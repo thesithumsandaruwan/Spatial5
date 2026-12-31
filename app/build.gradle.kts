@@ -14,12 +14,12 @@ val signingProps = Properties().apply {
 
 android {
     namespace = "dev.spatial5"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.spatial5"
         minSdk = 29          // playback capture (immersive mode) needs Android 10
-        targetSdk = 35
+        targetSdk = 36
         // Release builds pass these from the git tag (see .github/workflows/release.yml).
         versionCode = (findProperty("appVersionCode") as String?)?.toInt() ?: 2
         versionName = (findProperty("appVersionName") as String?) ?: "1.1"
@@ -41,6 +41,11 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
+    }
+    bundle {
+        language { enableSplit = true }
+        density { enableSplit = true }
+        abi { enableSplit = true }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

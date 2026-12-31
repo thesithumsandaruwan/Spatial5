@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -20,7 +21,13 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.dynamicanimation.animation.DynamicAnimation
+import dev.spatial5.audio.SpatializerProbe
 import dev.spatial5.ui.HeadSceneView
 import dev.spatial5.ui.SegmentedControl
 import dev.spatial5.ui.Springs
@@ -35,6 +42,7 @@ class MainActivity : Activity() {
     private lateinit var yawValue: TextView
     private lateinit var yawCaption: TextView
     private lateinit var toggle: TextView
+    private lateinit var quit: View
     private lateinit var enableImmersive: TextView
     private lateinit var audioMode: SegmentedControl
     private lateinit var trackMode: SegmentedControl
@@ -46,10 +54,18 @@ class MainActivity : Activity() {
     private lateinit var widthValue: TextView
     private lateinit var roomValue: TextView
     private lateinit var render: TextView
+    private lateinit var refreshAudio: TextView
     private lateinit var apps: LinearLayout
     private var visible = false
     private var lastSessions: String? = null
+    private var lastPrimaryStyle: Boolean? = null
+    private var lastStatusDotColor: Int = 0
     private val d by lazy { resources.displayMetrics.density }
+
+    // Pre-allocated speaker buffers for zero-allocation VSync updates.
+    private val spAz = FloatArray(HeadSceneView.MAX_SPEAKERS)
+    private val spLv = FloatArray(HeadSceneView.MAX_SPEAKERS)
+    private val spAmb = BooleanArray(HeadSceneView.MAX_SPEAKERS)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,45 +74,54 @@ class MainActivity : Activity() {
         scene = findViewById(R.id.scene)
         status = findViewById(R.id.status); statusDot = findViewById(R.id.status_dot)
         yawValue = findViewById(R.id.yaw_value); yawCaption = findViewById(R.id.yaw_caption)
-        toggle = findViewById(R.id.toggle); enableImmersive = findViewById(R.id.enable_immersive)
+        toggle = findViewById(R.id.toggle); quit = findViewById(R.id.quit)
+        enableImmersive = findViewById(R.id.enable_immersive)
         audioMode = findViewById(R.id.audio_mode); trackMode = findViewById(R.id.track_mode)
         audioCaption = findViewById(R.id.audio_caption); trackCaption = findViewById(R.id.track_caption)
         autoTune = findViewById(R.id.auto_tune)
         widthBar = findViewById(R.id.width); roomBar = findViewById(R.id.room)
         widthValue = findViewById(R.id.width_value); roomValue = findViewById(R.id.room_value)
-        render = findViewById(R.id.render); apps = findViewById(R.id.apps)
+        render = findViewById(R.id.render); refreshAudio = findViewById(R.id.refresh_audio)
+        apps = findViewById(R.id.apps)
+
         findViewById<TextView>(R.id.title).text = android.text.SpannableString(getString(R.string.title)).apply {
             setSpan(android.text.style.ForegroundColorSpan(getColor(R.color.accent)), length - 1, length, 0)
         }
 
         val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         scene.setBackground(getColor(R.color.hero_bg), dark)
-        applyInsets()
+        applyInsets(dark)
 
         // Primary action
         Springs.pressable(toggle, 0.97f); Springs.pressable(enableImmersive, 0.97f)
         toggle.setOnClickListener {
             when {
-                !LiveState.running -> if (ensurePermissions()) begin()
+                !LiveState.running -> if (ensureStartPermissions()) beginStart()
                 LiveState.paused -> TrackerService.send(this, TrackerService.ACTION_RESUME)   // permission kept: no prompt
                 else -> TrackerService.send(this, TrackerService.ACTION_PAUSE)
             }
         }
-        findViewById<View>(R.id.quit).setOnClickListener { TrackerService.send(this, TrackerService.ACTION_STOP) }
-        findViewById<View>(R.id.refresh_audio).apply {
+        quit.setOnClickListener { TrackerService.send(this, TrackerService.ACTION_STOP) }
+        refreshAudio.apply {
             Springs.pressable(this, 0.94f)
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                if (LiveState.running && prefs.immersive && !LiveState.immersiveRunning) { if (ensurePermissions()) begin() }
-                else if (LiveState.running) TrackerService.send(this@MainActivity, TrackerService.ACTION_REFRESH_AUDIO)
+                if (LiveState.running && prefs.immersive && !LiveState.immersiveRunning) {
+                    if (ensureAudioPermission()) requestCapture()
+                } else if (LiveState.running) {
+                    TrackerService.send(this@MainActivity, TrackerService.ACTION_REFRESH_AUDIO)
+                }
             }
         }
-        enableImmersive.setOnClickListener { if (ensurePermissions()) begin() }
+        enableImmersive.setOnClickListener {
+            if (ensureAudioPermission()) requestCapture()
+        }
         findViewById<View>(R.id.recenter).apply {
             Springs.pressable(this, 0.9f)
             setOnClickListener {
+                if (!LiveState.running) return@setOnClickListener
                 performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.KEYBOARD_TAP)
-                if (LiveState.running) TrackerService.send(this@MainActivity, TrackerService.ACTION_RECENTER)
+                TrackerService.send(this@MainActivity, TrackerService.ACTION_RECENTER)
             }
         }
 
@@ -141,7 +166,9 @@ class MainActivity : Activity() {
             getSystemService(android.content.ClipboardManager::class.java)
                 .setPrimaryClip(android.content.ClipData.newPlainText("Spatial5 diagnostics", text))
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            android.widget.Toast.makeText(this, "Diagnostics copied", android.widget.Toast.LENGTH_SHORT).show()
+            if (Build.VERSION.SDK_INT < 33) {
+                Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+            }
         }
 
         updateCaptions(); updateTuning(); updateText()
@@ -154,10 +181,10 @@ class MainActivity : Activity() {
     private fun handleRestore(i: Intent?) {
         if (i?.getBooleanExtra(EXTRA_RESTORE, false) != true) return
         i.removeExtra(EXTRA_RESTORE)
-        if (prefs.immersive && ensurePermissions()) begin()
+        if (prefs.immersive && ensureAudioPermission()) requestCapture()
     }
 
-    /** Result of the spatializer-engine experiment (filled in the background the first time Diagnostics is shown). */
+    /** Result of the public audio-capability diagnostic probe (filled once when Diagnostics opens). */
     @Volatile private var spatializerProbe = ""
     private var probeStarted = false
 
@@ -167,39 +194,42 @@ class MainActivity : Activity() {
             append("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             if (Build.VERSION.SDK_INT >= 32) {
                 val sp = getSystemService(android.media.AudioManager::class.java).spatializer
-                val attrs = android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build()
-                fun fmt(mask: Int) = android.media.AudioFormat.Builder().setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(48000).setChannelMask(mask).build()
                 append("\nAndroid spatializer: level ").append(when (sp.immersiveAudioLevel) {
                     android.media.Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE -> "none"
                     android.media.Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_MULTICHANNEL -> "multichannel"
                     else -> sp.immersiveAudioLevel.toString()
                 })
-                append(" · available ").append(sp.isAvailable).append(" · enabled ").append(sp.isEnabled)
-                append(" · head tracker ").append(if (Build.VERSION.SDK_INT >= 33) sp.isHeadTrackerAvailable.toString() else "n/a")
-                append("\nspatializes stereo ").append(sp.canBeSpatialized(attrs, fmt(android.media.AudioFormat.CHANNEL_OUT_STEREO)))
-                    .append(" · 5.1 ").append(sp.canBeSpatialized(attrs, fmt(android.media.AudioFormat.CHANNEL_OUT_5POINT1)))
             } else append("\nAndroid spatializer: not on this Android version")
             val fx = try { android.media.audiofx.AudioEffect.queryEffects()?.toList() ?: emptyList() } catch (_: Throwable) { emptyList() }
             append("\neffects (${fx.size}): ").append(fx.joinToString { "${it.name} [${it.implementor.take(18)}]" })
         }
     }
 
-    /** Edge-to-edge: content flows under the status/navigation bars; overlays keep clear of them. */
-    private fun applyInsets() {
+    /** Modern Android 15-clean edge-to-edge insets including display cutouts and landscape top padding. */
+    private fun applyInsets(dark: Boolean) {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
         val heroTop = findViewById<View>(R.id.hero_top)
         val controls = findViewById<View>(R.id.controls)
         val content = findViewById<View>(R.id.content)
-        val baseTop = heroTop.paddingTop; val baseBottom = controls.paddingBottom
-        window.decorView.setOnApplyWindowInsetsListener { v, insets ->
-            @Suppress("DEPRECATION") val top = insets.systemWindowInsetTop
-            @Suppress("DEPRECATION") val bottom = insets.systemWindowInsetBottom
-            @Suppress("DEPRECATION") val left = insets.systemWindowInsetLeft
-            @Suppress("DEPRECATION") val right = insets.systemWindowInsetRight
-            heroTop.setPadding(heroTop.paddingLeft, baseTop + top, heroTop.paddingRight, heroTop.paddingBottom)
-            controls.setPadding(controls.paddingLeft, controls.paddingTop, controls.paddingRight, baseBottom + bottom)
-            content.setPadding(left, 0, right, 0)
-            v.onApplyWindowInsets(insets)
+        val landscapeLayout = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val baseHeroTop = heroTop.paddingTop
+        val baseControlsTop = controls.paddingTop
+        val baseControlsBottom = controls.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            heroTop.setPadding(heroTop.paddingLeft, baseHeroTop + bars.top, heroTop.paddingRight, heroTop.paddingBottom)
+            controls.setPadding(
+                controls.paddingLeft,
+                if (landscapeLayout) baseControlsTop + bars.top else baseControlsTop,
+                controls.paddingRight,
+                baseControlsBottom + bars.bottom
+            )
+            content.setPadding(bars.left, 0, bars.right, 0)
+            ViewCompat.onApplyWindowInsets(v, insets)
         }
         // Readable column on tablets / wide windows.
         controls.addOnLayoutChangeListener { v, l, _, r, _, _, _, _, _ ->
@@ -207,10 +237,6 @@ class MainActivity : Activity() {
             val side = if (w > max) (w - max) / 2 else 0
             if (v.paddingLeft != side) v.post { v.setPadding(side, v.paddingTop, side, v.paddingBottom) }
         }
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-            (if ((resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES)
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
     }
 
     private fun updateCaptions() {
@@ -237,45 +263,95 @@ class MainActivity : Activity() {
     }
 
     /** Starts the service; in immersive mode asks Android for audio-capture consent first. */
-    private fun begin() {
+    private fun beginStart() {
         val canCapture = prefs.immersive && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (canCapture && !LiveState.immersiveRunning) {
-            try {
-                @Suppress("DEPRECATION")
-                startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), REQ_CAPTURE)
-                return
-            } catch (_: Throwable) { /* fall back to standard */ }
+            if (requestCapture(REQ_CAPTURE_START)) return
+            // Device cannot open capture dialog: start cleanly in Standard.
+            prefs.immersive = false
+            audioMode.select(0, true)
+            updateCaptions()
+            Toast.makeText(this, R.string.capture_declined, Toast.LENGTH_SHORT).show()
         }
         TrackerService.start(this)
     }
 
-    /** Immersive 3D on/off. On asks for audio sharing (now if running, else at Start); off releases it. */
-    private fun setImmersiveAudio(on: Boolean) {
-        prefs.immersive = on
-        audioMode.select(if (on) 1 else 0, true)
-        updateCaptions()
-        if (on && LiveState.running && !LiveState.immersiveRunning && ensurePermissions()) begin()
+    /** Launches Android's MediaProjection dialog (preferring full-screen capture on Android 14+). */
+    private fun requestCapture(requestCode: Int = REQ_CAPTURE_TOGGLE): Boolean = try {
+        val mgr = getSystemService(MediaProjectionManager::class.java)
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mgr.createScreenCaptureIntent()
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, requestCode)
+        true
+    } catch (_: Throwable) {
+        false
     }
 
-    /** Face tracking on/off. On asks for the camera; declining falls back to phone motion. */
-    private fun setFace(on: Boolean) {
-        prefs.faceMode = on
-        trackMode.select(if (on) 1 else 0, true)
+    /** Immersive 3D on/off. On asks ONLY for audio permission (and capture if running) before committing. */
+    private fun setImmersiveAudio(on: Boolean) {
+        if (!on) {
+            prefs.immersive = false
+            audioMode.select(0, true)
+            updateCaptions()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_IMMERSIVE)
+            return
+        }
+        if (LiveState.running && !LiveState.immersiveRunning) {
+            if (!requestCapture(REQ_CAPTURE_TOGGLE)) {
+                prefs.immersive = false
+                audioMode.select(0, true)
+                updateCaptions()
+                Toast.makeText(this, R.string.capture_declined, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        prefs.immersive = true
+        audioMode.select(1, true)
         updateCaptions()
-        if (on && ensurePermissions(REQ_PERMS_ONLY) && LiveState.running) TrackerService.start(this)
+    }
+
+    /** Face tracking on/off. On asks ONLY for camera permission before committing; declining stays on Motion. */
+    private fun setFace(on: Boolean) {
+        if (!on) {
+            prefs.faceMode = false
+            trackMode.select(0, true)
+            updateCaptions()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_FACE)
+            return
+        }
+        prefs.faceMode = true
+        trackMode.select(1, true)
+        updateCaptions()
+        if (LiveState.running) TrackerService.reload(this)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_CAPTURE) return
-        if (resultCode == RESULT_OK && data != null) TrackerService.startWithProjection(this, resultCode, data)
-        else {
-            // Declined: carry on privately in Standard rather than in a half-working state.
-            setImmersiveAudio(false)
-            android.widget.Toast.makeText(this, R.string.capture_declined, android.widget.Toast.LENGTH_SHORT).show()
-            TrackerService.start(this)
+        if (requestCode != REQ_CAPTURE_START && requestCode != REQ_CAPTURE_TOGGLE) return
+        if (resultCode == RESULT_OK && data != null) {
+            prefs.immersive = true
+            audioMode.select(1, true)
+            updateCaptions()
+            TrackerService.startWithProjection(this, resultCode, data)
+        } else {
+            // Declined: stay cleanly in Standard without disrupting an already-running service.
+            prefs.immersive = false
+            audioMode.select(0, true)
+            updateCaptions()
+            Toast.makeText(this, R.string.capture_declined, Toast.LENGTH_SHORT).show()
+            if (requestCode == REQ_CAPTURE_START && !LiveState.running) TrackerService.start(this)
         }
     }
 
@@ -300,38 +376,89 @@ class MainActivity : Activity() {
         (parent as? View)?.setOnClickListener { if (isEnabled) toggle() }
     }
 
-    private fun ensurePermissions(code: Int = REQ_PERMS): Boolean {
+    /** Requests only permissions needed to start the currently selected modes (asks notifications at most once). */
+    private fun ensureStartPermissions(): Boolean {
         val needed = buildList {
-            if (prefs.faceMode && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) add(Manifest.permission.CAMERA)
-            if (prefs.immersive && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) add(Manifest.permission.POST_NOTIFICATIONS)
+            if (prefs.faceMode && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.CAMERA)
+            }
+            if (prefs.immersive && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (Build.VERSION.SDK_INT >= 33 && !prefs.notifPrompted &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                prefs.notifPrompted = true
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
         if (needed.isEmpty()) return true
-        requestPermissions(needed.toTypedArray(), code)
+        requestPermissions(needed.toTypedArray(), REQ_START)
+        return false
+    }
+
+    private fun ensureAudioPermission(): Boolean {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return true
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_IMMERSIVE)
         return false
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        if (permissions.isEmpty()) {
+            // System cancelled permission dialog: restore visual controls to committed prefs.
+            trackMode.select(if (prefs.faceMode) 1 else 0, true)
+            audioMode.select(if (prefs.immersive) 1 else 0, true)
+            return
+        }
         fun denied(p: String) = permissions.indexOf(p).let { it >= 0 && grantResults.getOrNull(it) != PackageManager.PERMISSION_GRANTED }
         if (denied(Manifest.permission.CAMERA)) {
             setFace(false)
-            android.widget.Toast.makeText(this, R.string.camera_declined, android.widget.Toast.LENGTH_SHORT).show()
+            val permanentlyDenied = !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+            Toast.makeText(
+                this,
+                if (permanentlyDenied) R.string.camera_settings_hint else R.string.camera_declined,
+                if (permanentlyDenied) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            ).show()
         }
         if (denied(Manifest.permission.RECORD_AUDIO)) {
             setImmersiveAudio(false)
-            android.widget.Toast.makeText(this, R.string.capture_declined, android.widget.Toast.LENGTH_SHORT).show()
+            val permanentlyDenied = !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+            Toast.makeText(
+                this,
+                if (permanentlyDenied) R.string.capture_settings_hint else R.string.capture_declined,
+                if (permanentlyDenied) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            ).show()
         }
-        if (requestCode == REQ_PERMS) begin()
-        else if (LiveState.running) TrackerService.start(this)
+        when (requestCode) {
+            REQ_START -> beginStart()
+            REQ_FACE -> if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) setFace(true)
+            REQ_IMMERSIVE -> if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) setImmersiveAudio(true)
+        }
     }
 
     override fun onResume() {
-        super.onResume(); visible = true
+        super.onResume()
+        visible = true
+        // Reconcile if permissions were revoked in Android Settings while away.
+        if (prefs.faceMode && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            prefs.faceMode = false
+        }
+        if (prefs.immersive && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            prefs.immersive = false
+        }
+        audioMode.select(if (prefs.immersive) 1 else 0, false)
+        trackMode.select(if (prefs.faceMode) 1 else 0, false)
+        updateCaptions(); updateText()
         scene.onResume()
+        Choreographer.getInstance().removeFrameCallback(frame)
         Choreographer.getInstance().postFrameCallback(frame)
     }
 
-    override fun onPause() { super.onPause(); visible = false; scene.onPause() }
+    override fun onPause() {
+        visible = false
+        Choreographer.getInstance().removeFrameCallback(frame)
+        scene.onPause()
+        super.onPause()
+    }
 
     // ------------------------------------------------------------------ live updates
 
@@ -339,28 +466,40 @@ class MainActivity : Activity() {
     private val frame = object : Choreographer.FrameCallback {
         override fun doFrame(now: Long) {
             if (!visible) return
-            scene.update(LiveState.yaw, speakers(), LiveState.running && LiveState.active)
+            val on = LiveState.running && LiveState.active
+            val count = fillSpeakers(on)
+            scene.update(LiveState.yaw, on, count, spAz, spLv, spAmb)
             if (now - lastText > 150_000_000L) { lastText = now; updateText() }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
-    private fun speakers(): List<HeadSceneView.Speaker> {
+    /** Populates [spAz]/[spLv]/[spAmb] in place and returns the active speaker count (zero allocations). */
+    private fun fillSpeakers(on: Boolean): Int {
         val lv = LiveState.levels
-        val on = LiveState.running && LiveState.active
-        fun l(i: Int, fallback: Float = 0.25f) = if (!on) 0f else lv?.getOrNull(i) ?: fallback
+        fun lvl(i: Int, fallback: Float = 0.25f) = if (!on) 0f else lv?.getOrNull(i) ?: fallback
+        fun put(slot: Int, azimuth: Float, level: Float, ambient: Boolean) {
+            spAz[slot] = azimuth; spLv[slot] = level; spAmb[slot] = ambient
+        }
         val w = LiveState.width
         return when (LiveState.layout) {
-            LiveState.LAYOUT_SURROUND -> listOf(
-                HeadSceneView.Speaker(30f, l(0), false), HeadSceneView.Speaker(-30f, l(1), false), HeadSceneView.Speaker(0f, l(2), false),
-                HeadSceneView.Speaker(90f, l(6), true), HeadSceneView.Speaker(-90f, l(7), true),
-                HeadSceneView.Speaker(145f, l(4), true), HeadSceneView.Speaker(-145f, l(5), true))
-            LiveState.LAYOUT_UPMIX -> if (LiveState.cinema) listOf(
-                HeadSceneView.Speaker(45f, l(0), false), HeadSceneView.Speaker(-45f, l(1), false), HeadSceneView.Speaker(0f, l(2), false),
-                HeadSceneView.Speaker(120f, l(4), true), HeadSceneView.Speaker(-120f, l(5), true)) else listOf(
-                HeadSceneView.Speaker(w, l(0), false), HeadSceneView.Speaker(-w, l(1), false), HeadSceneView.Speaker(0f, l(2), false),
-                HeadSceneView.Speaker(110f, l(4), true), HeadSceneView.Speaker(-110f, l(5), true))
-            else -> listOf(HeadSceneView.Speaker(30f, l(0), false), HeadSceneView.Speaker(-30f, l(1), false))
+            LiveState.LAYOUT_SURROUND -> {
+                put(0, 30f, lvl(0), false); put(1, -30f, lvl(1), false); put(2, 0f, lvl(2), false)
+                put(3, 90f, lvl(6), true); put(4, -90f, lvl(7), true)
+                put(5, 145f, lvl(4), true); put(6, -145f, lvl(5), true)
+                7
+            }
+            LiveState.LAYOUT_UPMIX -> {
+                val fw = if (LiveState.cinema) 45f else w
+                val aw = if (LiveState.cinema) 120f else 110f
+                put(0, fw, lvl(0), false); put(1, -fw, lvl(1), false); put(2, 0f, lvl(2), false)
+                put(3, aw, lvl(4), true); put(4, -aw, lvl(5), true)
+                5
+            }
+            else -> {
+                put(0, 30f, lvl(0), false); put(1, -30f, lvl(1), false)
+                2
+            }
         }
     }
 
@@ -369,9 +508,12 @@ class MainActivity : Activity() {
         val paused = running && LiveState.paused
         toggle.setText(when { !running -> R.string.start; paused -> R.string.resume; else -> R.string.pause })
         val primary = !running || paused
-        (toggle.background.mutate() as? GradientDrawable)?.setColor(getColor(if (primary) R.color.accent else R.color.fill))
-        toggle.setTextColor(if (primary) 0xFFFFFFFF.toInt() else getColor(R.color.accent))
-        findViewById<View>(R.id.quit).visibility = if (running) View.VISIBLE else View.GONE
+        if (lastPrimaryStyle != primary) {
+            lastPrimaryStyle = primary
+            (toggle.background.mutate() as? GradientDrawable)?.setColor(getColor(if (primary) R.color.accent else R.color.fill))
+            toggle.setTextColor(if (primary) 0xFFFFFFFF.toInt() else getColor(R.color.accent))
+        }
+        quit.visibility = if (running) View.VISIBLE else View.GONE
         enableImmersive.visibility = if (running && prefs.immersive && !LiveState.immersiveRunning) View.VISIBLE else View.GONE
 
         val yaw = LiveState.yaw
@@ -379,15 +521,20 @@ class MainActivity : Activity() {
         yawCaption.text = when {
             !running -> "Not tracking"
             abs(yaw) < 3 -> "Facing forward"
+            abs(yaw) > 150 -> "Facing away"
             yaw > 0 -> "Turned left"
             else -> "Turned right"
         }
         status.text = if (running) shortStatus() else "Off"
-        statusDot.setColorFilter(getColor(when {
+        val dotColor = getColor(when {
             running && LiveState.active -> R.color.green
             running -> R.color.orange
             else -> R.color.label3
-        }))
+        })
+        if (lastStatusDotColor != dotColor) {
+            lastStatusDotColor = dotColor
+            statusDot.setColorFilter(dotColor)
+        }
 
         if (prefs.autoTune && prefs.immersive) {
             widthBar.progress = ((LiveState.width - 20f) / 0.5f).roundToInt().coerceIn(0, 100)
@@ -399,7 +546,7 @@ class MainActivity : Activity() {
             if (prefs.autoTune && prefs.immersive) " · Auto" else ""
 
         render.text = if (running) LiveState.render else "Head tracking is off"
-        findViewById<TextView>(R.id.refresh_audio).apply {
+        refreshAudio.apply {
             visibility = if (running && !LiveState.paused) View.VISIBLE else View.GONE
             setText(if (LiveState.scanning) R.string.refreshing else R.string.refresh)
         }
@@ -414,9 +561,10 @@ class MainActivity : Activity() {
         val diag = findViewById<TextView>(R.id.diag)
         if (diag.isShown) {
             if (!probeStarted) {
-                probeStarted = true; spatializerProbe = "spatializer engine test: running…"
-                Thread { spatializerProbe = "spatializer engine test: " +
-                    dev.spatial5.audio.SpatializerProbe.run(getSystemService(android.media.AudioManager::class.java)) }.start()
+                probeStarted = true; spatializerProbe = "audio capabilities: checking…"
+                Thread {
+                    spatializerProbe = SpatializerProbe.run(getSystemService(android.media.AudioManager::class.java))
+                }.start()
             }
             diag.text = deviceReport + "\n" + spatializerProbe + "\n" + (if (running) LiveState.diag else "service stopped")
         }
@@ -428,9 +576,11 @@ class MainActivity : Activity() {
         val s = LiveState.status
         return when {
             LiveState.paused -> "Paused"
+            s.startsWith("Paused: phone call") -> "In call"
             s.startsWith("Paused") -> "Connect earbuds"
             s.startsWith("Idle") -> "Waiting for music"
             s.startsWith("Screen off") -> "Camera paused"
+            s.startsWith("Camera in use") -> "Camera in use · Motion"
             s.startsWith("Camera permission") -> "Tracking · Motion"
             prefs.faceMode && LiveState.active -> if (!LiveState.faceVisible) "Looking for you…"
                 else (if (LiveState.cinema) "Cinema · Face" else "Tracking · Face") + if (LiveState.lowLight) " · Low light" else ""
@@ -469,8 +619,10 @@ class MainActivity : Activity() {
 
     companion object {
         const val EXTRA_RESTORE = "restore_immersive"
-        private const val REQ_PERMS = 1
-        private const val REQ_CAPTURE = 2
-        private const val REQ_PERMS_ONLY = 3
+        private const val REQ_START = 1
+        private const val REQ_CAPTURE_START = 2
+        private const val REQ_CAPTURE_TOGGLE = 5
+        private const val REQ_FACE = 3
+        private const val REQ_IMMERSIVE = 4
     }
 }

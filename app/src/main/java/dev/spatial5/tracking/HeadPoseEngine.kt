@@ -5,14 +5,16 @@ import kotlin.math.exp
 
 /**
  * Fuses the tracking inputs into one value: the listener's head yaw relative to the soundstage
- * (degrees, positive = head turned LEFT). All methods must be called from the same thread.
+ * (degrees, positive = head turned LEFT, wrapped continuously across (-180, +180] in 360° modes).
+ * All methods must be called from the same thread.
  *
  * FACE mode: head-vs-phone yaw comes from the front camera; between frames it is extrapolated with
- *   the face's velocity. With [worldAnchor] the phone's gyro heading is added, giving the head's
- *   direction in the room: the scene stays fixed in the world even when the phone moves, and only
- *   drifts back in front of you slowly (auto-recenter). Without it the scene follows the phone.
- * MOTION mode: the phone is assumed to move with your body (pocket / hand). Turning rotates the
- *   soundstage the other way, then it slowly re-centres in front of you.
+ *   the face's velocity. With [worldAnchor] the phone's gyro heading AT THE EXACT FRAME TIMESTAMP
+ *   is added, giving the head's direction in the room: the scene stays fixed in the world even
+ *   when the phone moves, with full 360° wrap and zero phantom jump when rotating the phone.
+ *   Without [worldAnchor] the scene follows the screen (clamped to front hemisphere).
+ * MOTION mode: the phone is assumed to move with your body (pocket / hand). Supports full 360°
+ *   continuous rotation around the soundstage, with optional slow auto-recentering.
  */
 class HeadPoseEngine {
     enum class Mode { FACE, MOTION }
@@ -47,6 +49,13 @@ class HeadPoseEngine {
     private var worldRefValid = false
     private var lastHeadWorld = 0.0
 
+    // Timestamped phone-gyro history ring buffer so camera frames fuse with the exact phone heading
+    // at frame exposure time instead of 30-80 ms later after ML Kit finishes.
+    private val histTime = DoubleArray(GYRO_HIST)
+    private val histYaw = DoubleArray(GYRO_HIST)
+    private var histHead = 0
+    private var histCount = 0
+
     private var output = 0.0
     private var lastTick = NONE
 
@@ -56,28 +65,73 @@ class HeadPoseEngine {
     init { smoothness = 0.5 }
 
     fun onFace(yawDeg: Double, timeSec: Double) {
-        val y = if (invert) -yawDeg else yawDeg
+        if (!yawDeg.isFinite()) return
         if (!faceVisible && faceTime != NONE && timeSec - faceTime > 0.5) faceFilter.reset()
-        faceYaw = faceFilter.filter(y, timeSec)
+        faceYaw = faceFilter.filter(yawDeg, timeSec)
         faceTime = timeSec
-        phoneYawAtFace = phoneYaw
+        phoneYawAtFace = phoneYawAt(timeSec)
         faceVisible = true
     }
 
     fun onFaceMissing() { faceVisible = false }
 
     /** Unwrapped, continuous phone yaw about the world vertical axis (degrees, + = CCW / left). */
-    fun onPhoneYaw(yawDeg: Double) {
+    fun onPhoneYaw(yawDeg: Double, timeSec: Double = Double.NaN) {
+        if (!yawDeg.isFinite()) return
         if (!havePhone) { havePhone = true; motionRef = yawDeg; phoneYawAtFace = yawDeg }
         phoneYaw = yawDeg
+        if (timeSec.isFinite()) {
+            // Keep monotonic timestamps in the ring buffer.
+            if (histCount == 0 || timeSec >= histTime[(histHead - 1 + GYRO_HIST) % GYRO_HIST]) {
+                histTime[histHead] = timeSec
+                histYaw[histHead] = yawDeg
+                histHead = (histHead + 1) % GYRO_HIST
+                if (histCount < GYRO_HIST) histCount++
+            }
+        }
+    }
+
+    /** Linearly interpolates phone yaw at [timeSec] from the gyro history buffer. */
+    private fun phoneYawAt(timeSec: Double): Double {
+        if (histCount == 0 || !timeSec.isFinite()) return phoneYaw
+        val oldestIdx = (histHead - histCount + GYRO_HIST) % GYRO_HIST
+        val newestIdx = (histHead - 1 + GYRO_HIST) % GYRO_HIST
+        if (timeSec <= histTime[oldestIdx]) return histYaw[oldestIdx]
+        if (timeSec >= histTime[newestIdx]) return histYaw[newestIdx]
+        // Walk backward from newest (camera delay is typically only 2-8 gyro samples back).
+        var cur = newestIdx
+        for (i in 1 until histCount) {
+            val prev = (cur - 1 + GYRO_HIST) % GYRO_HIST
+            val t0 = histTime[prev]; val t1 = histTime[cur]
+            if (timeSec in t0..t1) {
+                val span = t1 - t0
+                val f = if (span > 1e-6) (timeSec - t0) / span else 1.0
+                return histYaw[prev] + (histYaw[cur] - histYaw[prev]) * f
+            }
+            cur = prev
+        }
+        return phoneYaw
     }
 
     /** Re-learn "front" from the next face/pose (e.g. the phone was turned to landscape). */
     fun resetFront() { worldRefValid = false; centerValid = false }
 
+    /** Called when tracking pauses / goes idle so resuming never jumps to a stale pose. */
+    fun onIdle() {
+        faceFilter.reset()
+        faceTime = NONE
+        faceVisible = false
+        worldRefValid = false
+        centerValid = false
+        motionRef = phoneYaw
+        output = 0.0
+        lastTick = NONE
+    }
+
     fun recenter() {
         when (mode) {
-            Mode.FACE -> if (worldAnchor) { worldRef = lastHeadWorld; worldRefValid = true } else { centerOffset = faceYaw; centerValid = true }
+            Mode.FACE -> if (worldAnchor && havePhone) { worldRef = lastHeadWorld; worldRefValid = true }
+            else { centerOffset = faceYaw; centerValid = true }
             Mode.MOTION -> motionRef = phoneYaw
         }
     }
@@ -86,27 +140,34 @@ class HeadPoseEngine {
     fun tick(now: Double): Double {
         val dt = if (lastTick == NONE) 0.0 else (now - lastTick).coerceIn(0.0, 0.25)
         lastTick = now
-        val target = when (mode) {
+        val rawTarget = when (mode) {
             Mode.FACE -> faceTarget(now, dt)
             Mode.MOTION -> motionTarget(dt)
         }
-        if (target == null) {
-            // Tracking lost: glide back to the centre.
-            output += (0.0 - output) * (1 - exp(-dt / 0.7))
-        } else {
-            // Light final smoothing + slew limit so audio parameters never jump.
-            val k = 1 - exp(-dt / 0.03)
-            val step = ((target - output) * k).coerceIn(-MAX_SLEW * dt, MAX_SLEW * dt)
-            output += step
+        val full360 = mode == Mode.MOTION || (mode == Mode.FACE && worldAnchor && havePhone)
+        val target = rawTarget?.let {
+            val signed = if (invert) -it else it
+            if (full360) wrapDeg(signed) else signed.coerceIn(-MAX_SCREEN_YAW, MAX_SCREEN_YAW)
         }
-        output = output.coerceIn(-MAX_YAW, MAX_YAW)
+        if (target == null) {
+            // Tracking lost: glide back to the centre along the shortest arc.
+            val err = wrapDeg(0.0 - output)
+            output = wrapDeg(output + err * (1 - exp(-dt / 0.7)))
+        } else {
+            // Light final smoothing + slew limit along shortest arc so audio parameters never jump.
+            val k = 1 - exp(-dt / 0.03)
+            val err = wrapDeg(target - output)
+            val step = (err * k).coerceIn(-MAX_SLEW * dt, MAX_SLEW * dt)
+            output = wrapDeg(output + step)
+        }
+        if (!full360) output = output.coerceIn(-MAX_SCREEN_YAW, MAX_SCREEN_YAW)
         return output
     }
 
     private fun faceTarget(now: Double, dt: Double): Double? {
         if (faceTime == NONE) return null
-        val since = now - faceTime
-        val lead = (since + LATENCY_SEC).coerceAtMost(0.2)
+        val since = (now - faceTime).coerceAtLeast(0.0)
+        val lead = (since + CAMERA_LEAD_SEC).coerceAtMost(0.2)
         val predicted = if (faceVisible) (faceFilter.velocity * lead).coerceIn(-20.0, 20.0) else 0.0
         if (worldAnchor && havePhone) {
             // Head direction in the room = phone heading (at the frame) + head-vs-phone angle.
@@ -114,10 +175,10 @@ class HeadPoseEngine {
             lastHeadWorld = headWorld
             if (!worldRefValid) { worldRef = headWorld; worldRefValid = true }
             val rel = headWorld - worldRef
-            val hold = if (abs(rel) > 25) 2.5 else 0.6
+            val hold = if (abs(wrapDeg(rel)) > 25) 2.5 else 0.6
             if (since > hold) return null
             if (autoRecenter && faceVisible) {
-                val tau = if (abs(rel) > 50) 6.0 else 20.0
+                val tau = if (abs(wrapDeg(rel)) > 50) 6.0 else 20.0
                 worldRef += (headWorld - worldRef) * (1 - exp(-dt / tau))
             }
             return rel
@@ -150,8 +211,17 @@ class HeadPoseEngine {
 
     companion object {
         private const val NONE = -1.0
-        const val MAX_YAW = 85.0
+        private const val GYRO_HIST = 64
+        const val MAX_YAW = 180.0
+        const val MAX_SCREEN_YAW = 85.0
         private const val MAX_SLEW = 400.0        // deg/s
-        private const val LATENCY_SEC = 0.06      // camera + detector latency to compensate
+        private const val CAMERA_LEAD_SEC = 0.04  // remaining camera ISP delay on top of measured ML Kit delay
+
+        /** Wraps [deg] continuously into (-180, +180]. */
+        fun wrapDeg(deg: Double): Double {
+            var x = (deg + 180.0) % 360.0
+            if (x <= 0.0) x += 360.0
+            return x - 180.0
+        }
     }
 }

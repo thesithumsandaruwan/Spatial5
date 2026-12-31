@@ -1,67 +1,56 @@
 package dev.spatial5.audio
 
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.audiofx.AudioEffect
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.UUID
+import android.os.Build
 
 /**
- * Experiment: can an ordinary app attach the phone's own spatializer engine (e.g. Dolby's) to an
- * audio session and talk to it? If yes, it could be steered with our head pose in place, with no
- * capture at all. Runs only on a fresh, empty session (touches no app's audio) and releases at once.
- * Blocking; call from a background thread.
+ * Public-API audio capabilities diagnostic report (Play Store compliant: zero hidden-API reflection).
  */
 object SpatializerProbe {
 
-    // effect_spatializer.h parameter ids
-    private const val PARAM_SUPPORTED_LEVELS = 0
-    private const val PARAM_LEVEL = 1
-    private const val PARAM_HEADTRACKING_SUPPORTED = 2
-    private const val PARAM_HEADTRACKING_MODE = 3
-    private const val PARAM_SUPPORTED_CHANNEL_MASKS = 4
-    private const val PARAM_SUPPORTED_MODES = 5
+    fun run(audio: AudioManager): String = buildString {
+        val sr = AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
+        val fpb = audio.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER) ?: "?"
+        append("native output: $sr Hz · $fpb frames/buf")
 
-    fun run(audio: AudioManager): String {
-        val descs = try { AudioEffect.queryEffects()?.toList() ?: emptyList() } catch (t: Throwable) { return "query failed: $t" }
-        val targets = descs.filter { it.name.contains("spatializ", ignoreCase = true) }
-        if (targets.isEmpty()) return "no spatializer effect on this phone"
-        return targets.joinToString("\n") { d -> d.name + " [" + d.implementor + "]: " + probe(audio, d) }
+        val outs = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.type in REPORT_TYPES }
+            .joinToString { "${it.productName} (type ${it.type})" }
+            .ifEmpty { "none" }
+        append("\nheadphones: $outs")
+
+        if (Build.VERSION.SDK_INT >= 32) {
+            val sp = audio.spatializer
+            val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+            fun fmt(mask: Int) = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(48000)
+                .setChannelMask(mask)
+                .build()
+            append("\nspatializer: available ${sp.isAvailable} · enabled ${sp.isEnabled}")
+            if (Build.VERSION.SDK_INT >= 33) append(" · head tracker ${sp.isHeadTrackerAvailable}")
+            append(" · stereo ${sp.canBeSpatialized(attrs, fmt(AudioFormat.CHANNEL_OUT_STEREO))}")
+            append(" · 5.1 ${sp.canBeSpatialized(attrs, fmt(AudioFormat.CHANNEL_OUT_5POINT1))}")
+        }
+
+        val fx = try { AudioEffect.queryEffects()?.toList() ?: emptyList() } catch (_: Throwable) { emptyList() }
+        val hasDp = fx.any { it.type == AudioEffect.EFFECT_TYPE_DYNAMICS_PROCESSING }
+        append("\nDynamicsProcessing: ${if (hasDp) "yes" else "no"} · total effects: ${fx.size}")
     }
 
-    private fun probe(audio: AudioManager, d: AudioEffect.Descriptor): String {
-        val ctor = try {
-            AudioEffect::class.java.getDeclaredConstructor(UUID::class.java, UUID::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                .apply { isAccessible = true }
-        } catch (t: Throwable) { return "constructor not accessible (${t.javaClass.simpleName})" }
-        val session = audio.generateAudioSessionId()
-        val fx = try {
-            ctor.newInstance(d.type, d.uuid, 0, session) as AudioEffect
-        } catch (t: Throwable) {
-            val c = t.cause ?: t
-            return "create refused on session $session: ${c.javaClass.simpleName} ${c.message?.take(60) ?: ""}"
-        }
-        return try {
-            val out = StringBuilder("CREATED on session $session · control ${fx.hasControl()}")
-            out.append(" · levels ").append(read(fx, PARAM_SUPPORTED_LEVELS))
-            out.append(" · level ").append(read(fx, PARAM_LEVEL))
-            out.append(" · headtracking ").append(read(fx, PARAM_HEADTRACKING_SUPPORTED))
-            out.append(" · ht mode ").append(read(fx, PARAM_HEADTRACKING_MODE))
-            out.append(" · masks ").append(read(fx, PARAM_SUPPORTED_CHANNEL_MASKS))
-            out.append(" · modes ").append(read(fx, PARAM_SUPPORTED_MODES))
-            out.append(" · enable ").append(try { fx.setEnabled(true) } catch (t: Throwable) { t.javaClass.simpleName })
-            out.toString()
-        } finally {
-            try { fx.release() } catch (_: Throwable) {}
-        }
+    private val REPORT_TYPES = buildSet {
+        add(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+        add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
+        add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
+        add(AudioDeviceInfo.TYPE_USB_HEADSET)
+        add(AudioDeviceInfo.TYPE_USB_DEVICE)
+        add(AudioDeviceInfo.TYPE_HEARING_AID)
+        if (Build.VERSION.SDK_INT >= 31) add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+        if (Build.VERSION.SDK_INT >= 33) add(AudioDeviceInfo.TYPE_BLE_BROADCAST)
     }
-
-    /** getParameter(byte[] param, byte[] value) is hidden; returns the raw reply as hex, or why it failed. */
-    private fun read(fx: AudioEffect, param: Int): String = try {
-        val m = AudioEffect::class.java.getDeclaredMethod("getParameter", ByteArray::class.java, ByteArray::class.java).apply { isAccessible = true }
-        val p = ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(param).array()
-        val v = ByteArray(64)
-        val n = m.invoke(fx, p, v) as Int
-        if (n < 0) "err $n" else v.take(n.coerceAtMost(16)).joinToString("") { "%02x".format(it) }.ifEmpty { "ok(0)" }
-    } catch (t: Throwable) { (t.cause ?: t).javaClass.simpleName }
 }

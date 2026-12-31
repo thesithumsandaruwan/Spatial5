@@ -7,6 +7,7 @@ object LiveState {
     @Volatile var yaw = 0f
     @Volatile var yawVelocity = 0f       // deg/s
     @Volatile var faceVisible = false
+    @Volatile var cameraPreempted = false
     @Volatile var fps = 0f
     /** Camera brightness 0..255 and whether low-light face detection is active. */
     @Volatile var cameraLuma = 0
@@ -39,6 +40,18 @@ object LiveState {
     fun predictedYaw(leadSec: Double): Float {
         val lead = leadSec.coerceIn(0.0, MAX_LEAD).toFloat()
         return yaw + (yawVelocity * lead).coerceIn(-25f, 25f)
+    }
+
+    /** Clears transient runtime flags when the service stops cleanly. */
+    fun clear() {
+        running = false; active = false; paused = false
+        immersiveRunning = false; immersiveLost = false
+        cinema = false; scanning = false
+        faceVisible = false; cameraPreempted = false
+        yaw = 0f; yawVelocity = 0f; fps = 0f
+        cameraLuma = 0; lowLight = false
+        status = ""; sessions = ""; render = ""; diag = ""
+        levels = null; layout = LAYOUT_STANDARD
     }
 
     private const val MAX_LEAD = 0.15

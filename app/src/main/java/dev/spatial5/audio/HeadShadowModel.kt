@@ -14,8 +14,8 @@ import kotlin.math.tanh
  * soundstage. When the head turns by `yaw`, a world-fixed front source sits at azimuth -yaw relative
  * to the head. We re-shape the two ears by the *difference* between the head-related response at the
  * new azimuth and the response at 0 deg, using the Brown & Duda spherical-head shadow model
- * (single pole/zero per ear), plus a small broadband level shift that stands in for the interaural
- * time difference (time/intensity trading), which a gain/EQ-only effect cannot reproduce directly.
+ * (single pole/zero per ear), plus a smooth 360°-continuous broadband level shift (time/intensity
+ * trading) and rear high-frequency darkening.
  *
  * Conventions: azimuth in degrees, positive = source to the listener's LEFT.
  */
@@ -38,22 +38,21 @@ class HeadShadowModel(
      * @param outBands  size 2 x bandCount: EQ gains in dB.
      */
     fun compute(azimuthDeg: Double, strength: Double, outGain: FloatArray, outBands: Array<FloatArray>) {
-        val az = azimuthDeg.coerceIn(-MAX_AZ, MAX_AZ)
-        // Head shadow from the true direction (also behind you); balance below uses the clamped one.
-        val thetaL = angularDistance(azimuthDeg, 90.0)
-        val thetaR = angularDistance(azimuthDeg, -90.0)
+        val wrapped = wrapSigned(if (azimuthDeg.isFinite()) azimuthDeg else 0.0)
+        // Head shadow from the true direction (full 360°, including behind you).
+        val thetaL = angularDistance(wrapped, 90.0)
+        val thetaR = angularDistance(wrapped, -90.0)
         val shadowScale = strength * 0.9
         // Scene behind you (motion mode / big turns): both ears lose "air", as with a real rear source.
-        val rear = smooth((abs(azimuthDeg) - 70.0) / 80.0) * strength * REAR_DB
+        val rear = smooth((abs(wrapped) - 70.0) / 80.0) * strength * REAR_DB
         for (b in 0 until bandCount) {
             val air = if (centers[b] > 2000) rear * ((centers[b] - 2000) / 6000).coerceAtMost(1.0) else 0.0
             outBands[0][b] = shape((shadowDb(centers[b], thetaL) - refDb[b]) * shadowScale - air)
             outBands[1][b] = shape((shadowDb(centers[b], thetaR) - refDb[b]) * shadowScale - air)
         }
-        // Stage shift. Dolby (or any virtualiser after us) renders L/R as virtual speakers, so the image
-        // only moves if the balance changes a lot: a saturating curve gives ~6 dB at 30 deg and ~8 dB
-        // beyond 60 deg (default strength), applied mostly as a cut on the far side to keep headroom.
-        val pan = BALANCE_DB * strength * tanh(1.6 * sin(Math.toRadians(az)))
+        // 360°-continuous stage shift: sin(wrapped) peaks at ±90° and returns smoothly to 0 at ±180°
+        // (directly behind you) with zero L/R snap across ±180°.
+        val pan = BALANCE_DB * strength * tanh(1.6 * sin(Math.toRadians(wrapped)))
         val near = abs(pan) * 0.25
         val far = -abs(pan) * 0.75
         if (pan >= 0) { outGain[0] = near.toFloat(); outGain[1] = far.toFloat() }
@@ -87,6 +86,12 @@ class HeadShadowModel(
             var d = abs(a - b) % 360.0
             if (d > 180) d = 360 - d
             return d
+        }
+
+        private fun wrapSigned(deg: Double): Double {
+            var x = (deg + 180.0) % 360.0
+            if (x <= 0.0) x += 360.0
+            return x - 180.0
         }
     }
 }

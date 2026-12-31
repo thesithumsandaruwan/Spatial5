@@ -48,7 +48,9 @@
     <string name="hint_face">Phone motion can\'t see your head turn while the phone sits still. Face tracking can: it uses the front camera, and frames never leave the phone.</string>
     <string name="hint_face_btn">Use Face Tracking</string>
     <string name="camera_declined">Camera not allowed: using phone motion.</string>
+    <string name="camera_settings_hint">Camera is blocked in Android Settings: enable it there to use Face tracking.</string>
     <string name="capture_declined">Audio sharing not allowed: using Standard.</string>
+    <string name="capture_settings_hint">Audio permission is blocked in Android Settings: enable it there for Immersive 3D.</string>
     <string name="refresh">Refresh</string>
     <string name="refreshing">Finding…</string>
     <string name="copy">Copy</string>

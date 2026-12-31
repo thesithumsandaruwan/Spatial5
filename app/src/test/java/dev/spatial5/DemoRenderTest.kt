@@ -104,7 +104,7 @@ class DemoRenderTest {
     }
 
     private fun writeWav(f: File, interleaved: FloatArray) {
-        f.parentFile.mkdirs()
+        f.parentFile?.mkdirs()
         DataOutputStream(FileOutputStream(f).buffered()).use { o ->
             fun le32(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff); o.write(v shr 16 and 0xff); o.write(v shr 24 and 0xff) }
             fun le16(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff) }

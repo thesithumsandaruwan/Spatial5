@@ -3,6 +3,8 @@ package dev.spatial5.tracking
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
@@ -12,6 +14,7 @@ import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -20,30 +23,38 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.Observer
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
- * Estimates head yaw relative to the phone from the front camera using ML Kit's fast face detector
- * on tiny (320x240) frames. Frame processing is throttled: ~24 fps while a face is visible and
- * ~3 fps while searching, so the CPU mostly sleeps.
+ * Estimates head yaw relative to the phone from the front camera using ML Kit's face detector
+ * on 640x480 frames. Frame processing is throttled (~24 fps while a face is visible, ~5 fps
+ * while searching), handles dark rooms with gamma-lifted contrast stretching and adaptive
+ * exposure, passes accurate frame exposure timestamps, and recovers automatically if another app
+ * temporarily preempts the front camera.
  *
- * Callback: yaw in degrees (+ = head turned to the user's left) or null when no face is found.
+ * Callback: (yawDeg: + = head turned to the user's left, or null when no face found; frameTimeSec:
+ * elapsed-realtime seconds when the frame was exposed).
  */
 class FaceYawSource(
     private val context: Context,
     private val owner: LifecycleOwner,
     private val callbackExecutor: Executor,
-    private val onResult: (yawDeg: Double?) -> Unit,
+    private val onResult: (yawDeg: Double?, frameTimeSec: Double) -> Unit,
 ) {
+    private val main = Handler(Looper.getMainLooper())
     private val analysisExecutor = Executors.newSingleThreadExecutor { Thread(it, "face-analysis") }
-    private var detector: FaceDetector? = null
+    @Volatile private var detector: FaceDetector? = null
     /** Slower but more robust model, used while the fast one keeps missing (dark rooms, odd angles). */
-    private var accurate: FaceDetector? = null
+    @Volatile private var accurate: FaceDetector? = null
+    @Volatile private var closed = false
     private var camera: androidx.camera.core.Camera? = null
     private val lowLight = LowLight()
     @Volatile private var misses = 0
@@ -51,12 +62,15 @@ class FaceYawSource(
     private var frameNo = 0
     private var lastMeterMs = 0L
     private var evIndex = 0
-    /** Mean camera brightness 0..255 and whether low-light processing is active (diagnostics / UI). */
+    /** Mean camera brightness 0..255, low-light state, and whether another app preempted the camera. */
     @Volatile var brightness = 0; private set
     @Volatile var lowLightActive = false; private set
+    @Volatile var cameraPreempted = false; private set
     private var provider: ProcessCameraProvider? = null
     private var analysis: ImageAnalysis? = null
     private val displays = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+    private var displayRegistered = false
+    private var retryDelayMs = RETRY_MIN_MS
 
     /**
      * The face detector needs upright faces, so frames must be rotated for how the screen is turned
@@ -73,8 +87,35 @@ class FaceYawSource(
         override fun onDisplayRemoved(id: Int) {}
     }
 
+    private val cameraStateObserver = Observer<CameraState> { state ->
+        val err = state.error ?: return@Observer
+        val recoverable = err.type == CameraState.ErrorType.RECOVERABLE ||
+            err.code == CameraState.ERROR_CAMERA_IN_USE ||
+            err.code == CameraState.ERROR_MAX_CAMERAS_IN_USE
+        Log.w(TAG, "Camera state error code=${err.code} recoverable=$recoverable")
+        cameraPreempted = true
+        if (running && recoverable) scheduleRetry()
+    }
+
+    private val retryRunnable = Runnable {
+        if (!running || closed) return@Runnable
+        val p = provider
+        if (p != null) {
+            try { bind(p) } catch (t: Throwable) { Log.w(TAG, "Camera rebind failed: $t"); scheduleRetry() }
+        } else {
+            acquireProvider()
+        }
+    }
+
+    private fun scheduleRetry() {
+        main.removeCallbacks(retryRunnable)
+        main.postDelayed(retryRunnable, retryDelayMs)
+        retryDelayMs = (retryDelayMs * 2).coerceAtMost(RETRY_MAX_MS)
+    }
+
     private fun displayRotation(): Int =
         displays.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation ?: android.view.Surface.ROTATION_0
+
     @Volatile private var running = false
     @Volatile private var faceSeen = false
     private var lastProcessed = 0L
@@ -85,8 +126,10 @@ class FaceYawSource(
 
     /** Must be called on the main thread. */
     fun start() {
-        if (running) return
+        if (running || closed) return
         running = true
+        retryDelayMs = RETRY_MIN_MS
+        cameraPreempted = false
         if (detector == null) {
             fun options(mode: Int) = FaceDetectorOptions.Builder()
                 .setPerformanceMode(mode)
@@ -98,34 +141,60 @@ class FaceYawSource(
             detector = FaceDetection.getClient(options(FaceDetectorOptions.PERFORMANCE_MODE_FAST))
             accurate = FaceDetection.getClient(options(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE))
         }
+        acquireProvider()
+    }
+
+    private fun acquireProvider() {
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
-            if (!running) return@addListener
+            if (!running || closed) return@addListener
             try {
                 val p = future.get()
                 provider = p
                 bind(p)
             } catch (t: Throwable) {
                 Log.e(TAG, "Camera unavailable", t)
-                running = false
+                cameraPreempted = true
+                scheduleRetry()
             }
         }, ContextCompat.getMainExecutor(context))
     }
 
     /** Must be called on the main thread. */
     fun stop() {
+        main.removeCallbacks(retryRunnable)
         if (!running) return
         running = false
-        displays.unregisterDisplayListener(displayListener)
+        if (displayRegistered) {
+            displayRegistered = false
+            try { displays.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
+        }
+        camera?.cameraInfo?.cameraState?.removeObserver(cameraStateObserver)
+        analysis?.clearAnalyzer()
         analysis = null; camera = null; evIndex = 0
-        provider?.unbindAll()
-        fps = 0f; lowLightActive = false
+        try { provider?.unbindAll() } catch (_: Throwable) {}
+        fps = 0f; lowLightActive = false; cameraPreempted = false
+        faceSeen = false; misses = 0
     }
 
+    @Synchronized
+    private fun closeDetectorsIfIdle() {
+        if (!closed || inFlight) return
+        val fast = detector; val slow = accurate
+        detector = null; accurate = null
+        try { fast?.close() } catch (_: Throwable) {}
+        try { slow?.close() } catch (_: Throwable) {}
+    }
+
+    /** Must be called on the main thread when the service shuts down. */
     fun close() {
+        closed = true
         stop()
-        detector?.close(); detector = null
-        accurate?.close(); accurate = null
+        try {
+            analysisExecutor.execute { closeDetectorsIfIdle() }
+        } catch (_: Throwable) {
+            closeDetectorsIfIdle()
+        }
         analysisExecutor.shutdown()
     }
 
@@ -134,6 +203,7 @@ class FaceYawSource(
         val selector = CameraSelector.DEFAULT_FRONT_CAMERA
         if (!p.hasCamera(selector)) { Log.e(TAG, "No front camera"); running = false; return }
 
+        camera?.cameraInfo?.cameraState?.removeObserver(cameraStateObserver)
         val builder = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setResolutionSelector(
@@ -153,22 +223,35 @@ class FaceYawSource(
         val analysis = builder.build()
         this.analysis = analysis
         analysis.setAnalyzer(analysisExecutor, ::analyze)
-        displays.registerDisplayListener(displayListener, android.os.Handler(android.os.Looper.getMainLooper()))
+        if (!displayRegistered) {
+            displayRegistered = true
+            displays.registerDisplayListener(displayListener, main)
+        }
         p.unbindAll()
-        camera = p.bindToLifecycle(owner, selector, analysis)
+        val cam = p.bindToLifecycle(owner, selector, analysis)
+        camera = cam
+        cam.cameraInfo.cameraState.observe(owner, cameraStateObserver)
     }
 
     @OptIn(ExperimentalGetImage::class)
     private fun analyze(proxy: ImageProxy) {
-        val now = SystemClock.elapsedRealtime()
+        val arrivalNs = SystemClock.elapsedRealtimeNanos()
+        val now = arrivalNs / 1_000_000L
         val interval = if (faceSeen) 1000L / TARGET_FPS else SEARCH_INTERVAL_MS
         val media = proxy.image
         val fast = detector; val slow = accurate
-        if (!running || media == null || fast == null || slow == null || inFlight || now - lastProcessed < interval - 5) {
+        if (!running || closed || media == null || fast == null || slow == null || inFlight || now - lastProcessed < interval - 5) {
             proxy.close(); return
         }
         lastProcessed = now
+        if (cameraPreempted) { cameraPreempted = false; retryDelayMs = RETRY_MIN_MS }
         frameNo++
+
+        // Use sensor timestamp if it shares the elapsedRealtimeNanos clock base; else arrival minus pipeline delay.
+        val sensorNs = proxy.imageInfo.timestamp
+        val frameTimeSec = if (abs(arrivalNs - sensorNs) < 500_000_000L) sensorNs / 1e9
+            else (arrivalNs - 25_000_000L) / 1e9
+
         val rot = proxy.imageInfo.rotationDegrees
         val w = proxy.width; val h = proxy.height
         val plane = proxy.planes[0]
@@ -182,23 +265,42 @@ class FaceYawSource(
         lowLightActive = dark
         // Still missing: alternate in the slower, more robust model until the face is found again.
         val det = if (misses >= 6 && frameNo % 2 == 0) slow else fast
-        val image = if (enhance) {
-            val nv21 = lowLight.enhance(plane.buffer, plane.rowStride, w, h, if (dark) 0.65 else 1.0)
-            proxy.close()
-            InputImage.fromByteArray(nv21, w, h, rot, InputImage.IMAGE_FORMAT_NV21)
-        } else InputImage.fromMediaImage(media, rot)
-        inFlight = true
-        det.process(image)
-            .addOnSuccessListener(callbackExecutor) { faces ->
-                val face = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
-                faceSeen = face != null
-                misses = if (face != null) 0 else misses + 1
-                countFrame(now)
-                if (face != null) meterOnFace(face.boundingBox, w, h, rot, now)
-                onResult(face?.headEulerAngleY?.toDouble())
+        val image = try {
+            if (enhance) {
+                val nv21 = lowLight.enhance(plane.buffer, plane.rowStride, w, h, if (dark) 0.65 else 1.0)
+                proxy.close()
+                InputImage.fromByteArray(nv21, w, h, rot, InputImage.IMAGE_FORMAT_NV21)
+            } else {
+                InputImage.fromMediaImage(media, rot)
             }
-            .addOnFailureListener(callbackExecutor) { Log.w(TAG, "Detection failed: $it") }
-            .addOnCompleteListener { inFlight = false; if (!enhance) proxy.close() }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Frame prep failed: $t")
+            if (!enhance) try { proxy.close() } catch (_: Throwable) {}
+            return
+        }
+        inFlight = true
+        try {
+            det.process(image)
+                .addOnSuccessListener(callbackExecutor) { faces ->
+                    val face = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
+                    faceSeen = face != null
+                    misses = if (face != null) 0 else misses + 1
+                    countFrame(now)
+                    if (face != null) meterOnFace(face.boundingBox, w, h, rot, now)
+                    onResult(face?.headEulerAngleY?.toDouble(), frameTimeSec)
+                }
+                .addOnFailureListener(callbackExecutor) { Log.w(TAG, "Detection failed: $it") }
+                .addOnCompleteListener {
+                    inFlight = false
+                    if (!enhance) try { proxy.close() } catch (_: Throwable) {}
+                    if (closed) closeDetectorsIfIdle()
+                }
+        } catch (t: Throwable) {
+            inFlight = false
+            if (!enhance) try { proxy.close() } catch (_: Throwable) {}
+            if (closed) closeDetectorsIfIdle()
+            Log.w(TAG, "Detector threw synchronously: $t")
+        }
     }
 
     /** Brighter exposure in the dark (+1 EV), back to normal in good light. */
@@ -206,8 +308,10 @@ class FaceYawSource(
         val cam = camera ?: return
         val state = cam.cameraInfo.exposureState
         if (!state.isExposureCompensationSupported) return
+        val step = state.exposureCompensationStep.toFloat()
+        if (step <= 0f) return
         val target = when {
-            luma < 55 -> (1f / state.exposureCompensationStep.toFloat()).toInt()
+            luma < 55 -> (1f / step).toInt()
             luma > 100 -> 0
             else -> return
         }.coerceIn(state.exposureCompensationRange.lower, state.exposureCompensationRange.upper)
@@ -233,7 +337,7 @@ class FaceYawSource(
             val point = factory.createPoint(x.coerceIn(0f, w.toFloat()), y.coerceIn(0f, h.toFloat()), size)
             cam.cameraControl.startFocusAndMetering(
                 androidx.camera.core.FocusMeteringAction.Builder(point, androidx.camera.core.FocusMeteringAction.FLAG_AE)
-                    .setAutoCancelDuration(4, java.util.concurrent.TimeUnit.SECONDS).build()
+                    .setAutoCancelDuration(4, TimeUnit.SECONDS).build()
             )
         } catch (_: Throwable) { /* camera without AE regions: fine */ }
     }
@@ -251,5 +355,7 @@ class FaceYawSource(
         const val TAG = "FaceYaw"
         const val TARGET_FPS = 24
         const val SEARCH_INTERVAL_MS = 200L
+        const val RETRY_MIN_MS = 1500L
+        const val RETRY_MAX_MS = 8000L
     }
 }

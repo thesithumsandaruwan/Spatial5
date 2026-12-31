@@ -103,4 +103,53 @@ class QualityTest {
         println("auto room: dry ${"%.2f".format(dry.autoRoom)}, wet ${"%.2f".format(wet.autoRoom)}; width dry ${dry.autoWidth}, wet ${wet.autoWidth}")
         assertTrue(dry.autoRoom > wet.autoRoom + 0.08)
     }
+
+    @Test fun antiPhaseStereoPreservesEnergy() {
+        // Pure out-of-phase (surround-encoded) 1 kHz signal: L = +x, R = -x.
+        val anti: (Int, Int) -> Float = { i, ch ->
+            val v = (0.3 * sin(2 * PI * 1000.0 * i / sr)).toFloat()
+            if (ch == 0) v else -v
+        }
+        val (l, r) = run(2.0, 0f, 0f, anti)
+        fun rms(x: FloatArray) = sqrt(x.takeLast(sr).sumOf { (it * it).toDouble() } / sr)
+        val inRms = 0.3 / sqrt(2.0)
+        val outDb = 20 * log10(((rms(l) + rms(r)) / 2) / inRms)
+        println("anti-phase output level vs input: ${"%+.2f".format(outDb)} dB")
+        assertTrue("anti-phase energy preserved: $outDb dB", outDb > -3.5)
+    }
+
+    @Test fun sevenPointOneSideBassPassesThrough() {
+        val r = BinauralRenderer(sr, hrtf).apply { roomAmount = 0f }
+        val ch = 8; val hop = r.hop
+        val inp = FloatArray(hop * ch); val out = FloatArray(hop * 2)
+        val l = ArrayList<Float>()
+        for (b in 0 until (2.0 * sr / hop).toInt()) {
+            inp.fill(0f)
+            for (i in 0 until hop) {
+                inp[i * ch + 6] = (0.4 * sin(2 * PI * 60.0 * (b * hop + i) / sr)).toFloat()   // SL channel
+            }
+            r.process(inp, ch, 0f, out)
+            for (i in 0 until hop) l += out[2 * i]
+        }
+        val rmsL = sqrt(l.takeLast(sr).sumOf { (it * it).toDouble() } / sr)
+        val refRms = 0.4 * 0.7071 / sqrt(2.0)
+        val dbDiff = 20 * log10(rmsL / refRms)
+        println("7.1 SL 60 Hz bass level vs 0.707x input: ${"%+.2f".format(dbDiff)} dB")
+        assertTrue("7.1 side bass preserved: $dbDiff dB", abs(dbDiff) < 2.0)
+    }
+
+    @Test fun resetAndNanYawStayClean() {
+        val r = BinauralRenderer(sr, hrtf).apply { roomAmount = 0.25f }
+        val hop = r.hop
+        val inp = FloatArray(hop * 2); val out = FloatArray(hop * 2)
+        repeat(100) { b ->
+            for (i in 0 until hop) { inp[2 * i] = mix(b * hop + i, 0); inp[2 * i + 1] = mix(b * hop + i, 1) }
+            r.process(inp, 2, Float.NaN, out)
+            assertTrue("NaN yaw must not produce NaN audio", out.all { it.isFinite() })
+        }
+        r.reset()
+        inp.fill(0f)
+        r.process(inp, 2, 0f, out)
+        assertTrue("post-reset silence must stay silent", out.all { it == 0f })
+    }
 }

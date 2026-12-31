@@ -15,33 +15,43 @@ class Fft(val n: Int) {
 
     /** Forward transform (e^{-j}); [inverse] uses e^{+j} and does NOT scale by 1/n. */
     fun transform(re: FloatArray, im: FloatArray, inverse: Boolean = false) {
-        for (i in 0 until n) {
-            val j = rev[i]
+        val len = n
+        val perm = rev
+        for (i in 0 until len) {
+            val j = perm[i]
             if (j > i) {
                 var t = re[i]; re[i] = re[j]; re[j] = t
                 t = im[i]; im[i] = im[j]; im[j] = t
             }
         }
-        val sign = if (inverse) -1f else 1f
+        val ct = cosT
+        val st = sinT
+        val sign = if (inverse) 1f else -1f
         var size = 2
-        while (size <= n) {
-            val half = size / 2
-            val step = n / size
+        while (size <= len) {
+            val half = size shr 1
+            val step = len / size
             var i = 0
-            while (i < n) {
+            while (i < len) {
                 var k = 0
-                for (j in i until i + half) {
-                    val wr = cosT[k]; val wi = sign * -sinT[k]
+                var j = i
+                val end = i + half
+                while (j < end) {
+                    val wr = ct[k]
+                    val wi = sign * st[k]
                     val l = j + half
-                    val tr = re[l] * wr - im[l] * wi
-                    val ti = re[l] * wi + im[l] * wr
-                    re[l] = re[j] - tr; im[l] = im[j] - ti
-                    re[j] += tr; im[j] += ti
+                    val rl = re[l]; val il = im[l]
+                    val tr = rl * wr - il * wi
+                    val ti = rl * wi + il * wr
+                    val rj = re[j]; val ij = im[j]
+                    re[l] = rj - tr; im[l] = ij - ti
+                    re[j] = rj + tr; im[j] = ij + ti
                     k += step
+                    j++
                 }
                 i += size
             }
-            size *= 2
+            size = size shl 1
         }
     }
 }

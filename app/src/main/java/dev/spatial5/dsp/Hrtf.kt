@@ -18,29 +18,41 @@ import kotlin.math.sin
  *
  * Azimuth convention: degrees, 0 = straight ahead, positive = to the LEFT, wraps at 360.
  */
-class Hrtf private constructor(val bins: Int, private val re: FloatArray, private val im: FloatArray) {
+class Hrtf private constructor(val bins: Int, internal val reData: FloatArray, internal val imData: FloatArray) {
 
     /** Writes the interpolated response of [ear] (0 = left, 1 = right) for [azimuthDeg] at bin [k] into out[0..1]. */
     fun lookup(ear: Int, azimuthDeg: Float, k: Int, out: FloatArray) {
-        var a = azimuthDeg % 360f
-        if (a < 0) a += 360f
-        val i0 = a.toInt() % 360
-        val f = a - a.toInt()
-        val i1 = (i0 + 1) % 360
-        val p0 = (ear * 360 + i0) * bins + k
-        val p1 = (ear * 360 + i1) * bins + k
-        out[0] = re[p0] + (re[p1] - re[p0]) * f
-        out[1] = im[p0] + (im[p1] - im[p0]) * f
+        var a = wrap360(azimuthDeg)
+        val i0 = a.toInt()
+        val f = a - i0
+        val idx0 = if (i0 >= 360) 0 else i0
+        val idx1 = if (idx0 == 359) 0 else idx0 + 1
+        val p0 = (ear * 360 + idx0) * bins + k
+        val p1 = (ear * 360 + idx1) * bins + k
+        out[0] = reData[p0] + (reData[p1] - reData[p0]) * f
+        out[1] = imData[p0] + (imData[p1] - imData[p0]) * f
     }
 
     /** Index of the first value for (ear, integer azimuth); bins follow contiguously. Fast path for fixed sources. */
     fun offset(ear: Int, azimuthDeg: Int): Int = (ear * 360 + Math.floorMod(azimuthDeg, 360)) * bins
-    fun re(i: Int) = re[i]
-    fun im(i: Int) = im[i]
+    fun re(i: Int) = reData[i]
+    fun im(i: Int) = imData[i]
 
     companion object {
         private const val HEAD_RADIUS = 0.0875
         private const val SPEED_OF_SOUND = 343.0
+
+        /** Wraps any finite angle into [0, 360); returns 0 for NaN/Infinite. */
+        fun wrap360(deg: Float): Float {
+            if (!deg.isFinite()) return 0f
+            var a = deg
+            if (a >= 360f || a < 0f) {
+                a %= 360f
+                if (a < 0f) a += 360f
+                if (a >= 360f) a = 0f
+            }
+            return a
+        }
 
         /** Interaural time difference (s), positive when the source is on the left. */
         fun itd(azimuthDeg: Double): Double {

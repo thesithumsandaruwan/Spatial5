@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -31,27 +32,30 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.core.net.toUri
 import androidx.core.os.HandlerCompat
 import androidx.lifecycle.LifecycleService
 import dev.spatial5.audio.ImmersiveEngine
+import dev.spatial5.audio.SessionProber
 import dev.spatial5.audio.SpatialEffectManager
 import dev.spatial5.audio.SpatialEffectManager.Mode
 import dev.spatial5.tracking.FaceYawSource
 import dev.spatial5.tracking.HeadPoseEngine
 import dev.spatial5.tracking.PhoneMotionSource
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.exp
 
 /**
  * Foreground service: head tracking + audio. Two audio paths:
  *  - Immersive: players' audio is captured (MediaProjection playback capture), their own output is
  *    muted, and [ImmersiveEngine] re-renders it binaurally with head tracking.
- *  - Light: per-ear EQ shaping applied in place to each player session (fallback for apps that
- *    block capture, or when immersive is off).
- * Everything sleeps when nothing plays on headphones.
+ *  - Standard: per-ear EQ shaping applied in place (fallback for DRM apps or when immersive is off).
+ * Everything sleeps cleanly when nothing plays on headphones or during a phone/VoIP call.
  *
  * Threads: main = camera binding + system callbacks; "tracker" = engine, sensors, ML results,
- * effects and session bookkeeping; "immersive-audio" = real-time audio; "scan" = dumpsys.
+ * effects and session bookkeeping; "immersive-audio" = real-time audio; "scan" = session prober.
  */
 class TrackerService : LifecycleService() {
 
@@ -82,21 +86,23 @@ class TrackerService : LifecycleService() {
     private var lastFullScanMs = 0L
     private var lastQuickScanMs = 0L
     private var lastIdentifiedUid: Int? = null
-    /** Sessions muted by fast adopt (session -> when), verified by the 3D audio continuing. */
+    /** Sessions muted by fast adopt (session -> when), verified by 3D audio continuing. */
     private val adopted = HashMap<Int, Long>()
-    private lateinit var prober: dev.spatial5.audio.SessionProber
+    private lateinit var prober: SessionProber
     private val failedSessions = HashSet<Int>()
     private var captureUids: Set<Int> = emptySet()
-    /** Global in-place head tracking (session 0) for audio we can't re-render: unknown apps, apps that block capture. */
+    /** Global in-place head tracking (session 0) for audio we can't re-render: unknown apps, DRM apps. */
     private var globalEngaged = false
     private var globalSupported = true
     private var strength = 0.6
     private var prevYaw = 0.0
     private var yawVel = 0.0
     private var lastTickTime = 0.0
+    private var receiversRegistered = false
 
     // Shared state.
     @Volatile private var headphones = false
+    @Volatile private var mediaPlaying = false
     @Volatile private var immersive: ImmersiveEngine? = null
     private var projection: MediaProjection? = null
     private var active = false
@@ -112,13 +118,14 @@ class TrackerService : LifecycleService() {
         audio = getSystemService(AudioManager::class.java)
         thread = HandlerThread("tracker", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         tracker = HandlerCompat.createAsync(thread.looper)
-        face = FaceYawSource(this, this, { tracker.post(it) }) { yaw ->
-            if (yaw != null) engine.onFace(yaw, now()) else engine.onFaceMissing()
+        face = FaceYawSource(this, this, { tracker.post(it) }) { yaw, frameTimeSec ->
+            if (yaw != null) engine.onFace(yaw, frameTimeSec) else engine.onFaceMissing()
         }
-        motion = PhoneMotionSource(this, tracker) { engine.onPhoneYaw(it) }
-        prober = dev.spatial5.audio.SessionProber(audio)
+        motion = PhoneMotionSource(this, tracker) { yaw, timeSec -> engine.onPhoneYaw(yaw, timeSec) }
+        prober = SessionProber(audio)
         screenOn = getSystemService(PowerManager::class.java).isInteractive
         headphones = headphonesConnected()
+        mediaPlaying = somethingPlaying()
 
         createChannel()
         goForeground(withProjection = false)
@@ -132,11 +139,15 @@ class TrackerService : LifecycleService() {
         ContextCompat.registerReceiver(this, screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiversRegistered = true
         audio.registerAudioPlaybackCallback(playbackCallback, main)
         audio.registerAudioDeviceCallback(deviceCallback, main)
         displays.registerDisplayListener(displayListener, main)
 
         LiveState.running = true
+        LiveState.paused = false
+        LiveState.immersiveLost = false
+        evaluate()
         main.post(heartbeat)
         tracker.post(watchdog)
     }
@@ -149,7 +160,16 @@ class TrackerService : LifecycleService() {
             ACTION_REFRESH_AUDIO -> tracker.post { refreshAudio() }
             ACTION_PAUSE -> setPaused(true)
             ACTION_RESUME -> setPaused(false)
-            ACTION_REFRESH -> { goForeground(withProjection = projection != null); setPaused(false) }
+            ACTION_RELOAD -> {
+                // Reload permissions / FGS type / prefs without altering paused state.
+                goForeground(withProjection = projection != null)
+                applyPrefs()
+                evaluate()
+            }
+            ACTION_REFRESH -> {
+                goForeground(withProjection = projection != null)
+                setPaused(false)
+            }
             ACTION_PROJECTION -> {
                 paused = false; LiveState.paused = false
                 val code = intent.getIntExtra(EXTRA_CODE, Activity.RESULT_CANCELED)
@@ -191,43 +211,70 @@ class TrackerService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        displays.unregisterDisplayListener(displayListener)
-        LiveState.cinema = false
-        LiveState.running = false; LiveState.active = false; LiveState.immersiveRunning = false; LiveState.paused = false
+        try { displays.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
         main.removeCallbacksAndMessages(null)
-        prefs.sp.unregisterOnSharedPreferenceChangeListener(prefListener)
-        unregisterReceiver(sessionReceiver)
-        unregisterReceiver(screenReceiver)
-        audio.unregisterAudioPlaybackCallback(playbackCallback)
-        audio.unregisterAudioDeviceCallback(deviceCallback)
+        try { prefs.sp.unregisterOnSharedPreferenceChangeListener(prefListener) } catch (_: Throwable) {}
+        if (receiversRegistered) {
+            receiversRegistered = false
+            try { unregisterReceiver(sessionReceiver) } catch (_: Throwable) {}
+            try { unregisterReceiver(screenReceiver) } catch (_: Throwable) {}
+        }
+        try { audio.unregisterAudioPlaybackCallback(playbackCallback) } catch (_: Throwable) {}
+        try { audio.unregisterAudioDeviceCallback(deviceCallback) } catch (_: Throwable) {}
+        prober.cancel()
         face.close()
         stopImmersive()
         scanExec.shutdownNow()
         tracker.removeCallbacksAndMessages(null)
-        tracker.post {
+        val latch = CountDownLatch(1)
+        val posted = tracker.post {
             motion.stop()
-            effects.releaseAll()          // un-mutes every player
-            thread.quitSafely()
+            effects.releaseAll()          // un-mutes every player synchronously before restart can happen
+            latch.countDown()
         }
+        if (posted) {
+            try { latch.await(250, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        }
+        thread.quitSafely()
+        LiveState.clear()
         super.onDestroy()
     }
 
     // ---------------------------------------------------------------- immersive audio
 
     private fun startImmersive(code: Int, data: Intent) {
-        if (Build.VERSION.SDK_INT < 29) return
         stopImmersive()
-        goForeground(withProjection = true)
+        val fgsType = goForeground(withProjection = true)
+        if (fgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION == 0) {
+            Log.e(TAG, "MEDIA_PROJECTION foreground service type was refused (got $fgsType)")
+            goForeground(withProjection = false)
+            evaluate()
+            return
+        }
         val p = try {
             getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
-        } catch (t: Throwable) { Log.e(TAG, "projection refused", t); null } ?: return
+        } catch (t: Throwable) { Log.e(TAG, "projection refused", t); null }
+        if (p == null) {
+            goForeground(withProjection = false)
+            evaluate()
+            return
+        }
         p.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                main.post { if (projection === p) { LiveState.immersiveLost = true; stopImmersive(); lastStatus = ""; evaluate() } }
+                main.post {
+                    if (projection === p) {
+                        LiveState.immersiveLost = true
+                        stopImmersive()
+                        goForeground(withProjection = false)
+                        lastStatus = ""
+                        evaluate()
+                    }
+                }
             }
         }, main)
         projection = p
         LiveState.immersiveLost = false
+        prober.resetCancel()
         val e = ImmersiveEngine(this, p) { lead -> LiveState.predictedYaw(lead) }
         e.stageHalfWidth = prefs.stageHalfWidthDeg
         e.roomAmount = prefs.room / 100f
@@ -236,17 +283,29 @@ class TrackerService : LifecycleService() {
         immersive = e
         e.start()
         LiveState.immersiveRunning = true
-        tracker.post { reconcile() }
+        tracker.post {
+            // Re-queue known active sessions for immediate 3D handoff.
+            sessions.values.forEach { if (it.uid > 0 && it.pkg !in prefs.blocked) mutedUids += it.uid }
+            reconcile()
+        }
         evaluate()
     }
 
     private fun stopImmersive() {
-        val e = immersive ?: return
+        val e = immersive
+        val pr = projection
+        if (e == null && pr == null) return
         immersive = null
+        projection = null
         LiveState.immersiveRunning = false
-        e.stop()
-        projection?.let { pr -> projection = null; try { pr.stop() } catch (_: Throwable) {} }
-        tracker.post { reconcile() }
+        prober.cancel()
+        e?.stop()
+        if (pr != null) { try { pr.stop() } catch (_: Throwable) {} }
+        tracker.post {
+            adopted.clear()
+            pendingDiscovery.clear()
+            reconcile()
+        }
     }
 
     /**
@@ -254,20 +313,22 @@ class TrackerService : LifecycleService() {
      *  - Immersive on: muted apps are re-rendered in 3D. Known apps (announced session) are captured
      *    by uid; players found by session scan force "capture all media", excluding every known
      *    un-muted app so nothing is ever heard twice.
-     *  - Everything not re-rendered gets the global in-place effect while it plays (bypassed, not
-     *    destroyed, when idle: no glitches).
-     *  - Immersive off: global in-place effect for everything.
+     *  - Everything not re-rendered gets the global in-place effect while headphones + media are active
+     *    (bypassed, not destroyed, when idle: no glitches, and never runs on phone speakers).
+     *  - Immersive off: global in-place effect while playing on headphones.
      */
     private fun reconcile() {
         val e = immersive
         if (paused) {
             effects.apply(emptyMap())                 // un-mute every app, no global effect
-            e?.captureAll = false; e?.uids = emptySet(); e?.probeUids = emptySet(); captureUids = emptySet()
+            e?.updateCapture(emptySet(), captureAll = false, excludeUids = emptySet())
+            e?.probeUids = emptySet()
+            captureUids = emptySet()
             LiveState.sessions = ""
             return
         }
         val immersiveOn = e != null && prefs.immersive && headphones
-        if (!immersiveOn) { mutedUids.clear(); mutedDiscovered.clear() }
+        if (!immersiveOn) { mutedUids.clear(); mutedDiscovered.clear(); adopted.clear() }
         val wanted = HashMap<Int, Mode>()
         val capture = HashSet<Int>()
         val open = HashSet<Int>()
@@ -278,21 +339,26 @@ class TrackerService : LifecycleService() {
             if (muted) { wanted[id] = Mode.MUTE; if (s.uid > 0) capture += s.uid }
             else {
                 if (immersiveOn && s.uid > 0) open += s.uid
-                if (!globalSupported && !s.discovered) wanted[id] = Mode.SHAPE
+                if (!globalSupported && !s.discovered && headphones) wanted[id] = Mode.SHAPE
             }
         }
-        val failed = effects.apply(wanted).toMutableSet()
+        val wantGlobalNow = headphones && mediaPlaying && (!immersiveOn || globalEngaged)
+        val initDisabled = if (globalSupported && !wantGlobalNow) setOf(0) else emptySet()
+        val failed = effects.apply(wanted, initiallyDisabled = initDisabled).toMutableSet()
         if (0 in failed) { globalSupported = false; failed.remove(0); reconcile(); return }
         failedSessions += failed
-        effects.setEnabled(0, !immersiveOn || globalEngaged)
+        effects.setEnabled(0, wantGlobalNow)
         // Only capture apps whose mute actually took effect, so nothing is ever heard twice.
         val muted = capture.filterTo(HashSet()) { uid -> sessions.any { (id, s) -> s.uid == uid && effects.modeOf(id) == Mode.MUTE } }
         val anyDiscovered = mutedDiscovered.any { effects.modeOf(it) == Mode.MUTE }
         captureUids = if (anyDiscovered) muted + setOf(-1) else muted
-        e?.captureAll = immersiveOn && anyDiscovered
-        e?.excludeUids = if (immersiveOn) open - muted else emptySet()
-        e?.uids = if (immersiveOn) muted else emptySet()
-        e?.probeUids = if (immersiveOn) open - muted else emptySet()
+        val openOnly = if (immersiveOn) open - muted else emptySet()
+        e?.updateCapture(
+            uids = if (immersiveOn) muted else emptySet(),
+            captureAll = immersiveOn && anyDiscovered,
+            excludeUids = openOnly,
+        )
+        e?.probeUids = openOnly
         LiveState.sessions = describe()
     }
 
@@ -317,36 +383,44 @@ class TrackerService : LifecycleService() {
     }
 
     /**
-     * Apps that could be playing media: players that announced sessions before, then every installed
-     * app with a media-button receiver, media browser service, or audio/video viewer.
+     * Apps that could be playing media: players that announced sessions before, known popular
+     * streaming apps, and installed apps with media/audio/video/browser intent filters (all
+     * declared via Play-Store-compliant `<queries>`).
      */
     private fun candidateUids(): List<Int> {
         val pm = packageManager
         val pkgs = LinkedHashSet<String>()
         pkgs += prefs.knownPlayers
         pkgs += prefs.verified
+        pkgs += POPULAR_MEDIA_PKGS
         fun add(list: List<android.content.pm.ResolveInfo>) = list.forEach { r ->
             (r.activityInfo?.packageName ?: r.serviceInfo?.packageName)?.let { pkgs += it }
         }
         try {
             add(pm.queryBroadcastReceivers(Intent(Intent.ACTION_MEDIA_BUTTON), 0))
             add(pm.queryIntentServices(Intent("android.media.browse.MediaBrowserService"), 0))
+            add(pm.queryIntentServices(Intent("androidx.media3.session.MediaSessionService"), 0))
+            add(pm.queryIntentServices(Intent("androidx.media3.session.MediaLibraryService"), 0))
             for (type in listOf("audio/*", "video/*")) add(pm.queryIntentActivities(
-                Intent(Intent.ACTION_VIEW).setDataAndType(android.net.Uri.parse("content://x/y"), type), 0))
+                Intent(Intent.ACTION_VIEW).setDataAndType("content://x/y".toUri(), type), 0))
+            add(pm.queryIntentActivities(Intent(Intent.ACTION_VIEW, "https://example.com".toUri()), 0))
         } catch (_: Throwable) {}
         val me = Process.myUid()
         return pkgs.mapNotNull { uidOf(it).takeIf { u -> u >= 10000 && u != me } }.distinct()
     }
 
     private fun mediaPlayers(ownPlaying: Boolean): Int =
-        audio.activePlaybackConfigurations.count { it.audioAttributes.usage in MEDIA_USAGES } - (if (ownPlaying) 1 else 0)
+        (audio.activePlaybackConfigurations.count { it.audioAttributes.usage in MEDIA_USAGES } - (if (ownPlaying) 1 else 0))
+            .coerceAtLeast(0)
 
     /**
      * Self-healing 3D/standard switching, every 250 ms:
-     *  - Muted apps that produce captured audio are "verified" (remembered): they're never switched
-     *    out on a quiet gap between songs.
-     *  - Something plays but the 3D capture is silent: unverified muted apps are un-muted (they block
-     *    capture) and the global effect covers the audio, while a session scan looks for the player.
+     *  - Muted apps that produce REAL captured audio are "verified" (remembered): they're never
+     *    switched out on a quiet gap between songs, and never added to the blocked list on silence.
+     *  - Fast-adopted sessions that fail to sustain 3D audio are un-adopted promptly so switching
+     *    between two different apps never leaves the new app muted.
+     *  - Something plays while 3D capture has no signal: unverified muted apps are un-muted (they
+     *    block capture) and the global effect covers the audio, while a session scan locates the player.
      *  - The probe hears a known, un-muted app -> it's capturable: mute it and render it in 3D.
      */
     private val watchdog = object : Runnable {
@@ -360,37 +434,70 @@ class TrackerService : LifecycleService() {
             } else if (e != null && captureUids.isNotEmpty() &&
                 (!e.alive || (e.captureChannels == 0 && now - e.uidsSetMs > 1500))) {
                 Log.w(TAG, "capture unavailable, falling back to standard mode")
-                main.post { stopImmersive(); evaluate() }
+                main.post { stopImmersive(); goForeground(withProjection = false); evaluate() }
             } else if (e != null && prefs.immersive && headphones && !paused) {
                 val media = mediaPlayers(e.trackPlaying)
                 val anyMuted = captureUids.isNotEmpty()
-                val mainSilentFor = if (!anyMuted) Long.MAX_VALUE else now - e.lastSignalMs
-                val settled = !anyMuted || now - e.captureStartedMs > 1500
+                val realSignal = e.hasRealSignal
+                val signalRefMs = if (realSignal) e.lastSignalMs else e.captureStartedMs
+                val mainSilentFor = if (!anyMuted || signalRefMs <= 0L) Long.MAX_VALUE else now - signalRefMs
+                val settled = !anyMuted || (e.captureStartedMs > 0L && now - e.captureStartedMs > 1500)
                 var changed = false
 
                 if (anyMuted && e.captureChannels > 2 && !e.forceStereo && media > 0 && settled && mainSilentFor > 1500) {
-                    e.forceStereo = true                       // multichannel capture silent on this phone
+                    e.setForceStereo(true)                     // multichannel capture silent on this phone
                 } else {
-                    // Verify: audio is coming out of the capture.
-                    if (anyMuted && now - e.lastSignalMs < 300) {
+                    // Verify: REAL non-zero audio is coming out of the capture.
+                    if (anyMuted && realSignal && now - e.lastSignalMs < 400) {
                         val unverifiedUids = mutedUids - verifiedUids
                         val unverifiedSessions = mutedDiscovered - verifiedSessions
                         if (unverifiedUids.size + unverifiedSessions.size <= 1) {
                             verifiedUids += unverifiedUids; verifiedSessions += unverifiedSessions
                             prefs.addVerified(sessions.values.filter { it.uid in unverifiedUids }.map { it.pkg }.toSet())
                         }
+                        // Confirm fast-adopted sessions once 3D audio continues smoothly past 1.2 s.
+                        val iter = adopted.entries.iterator()
+                        while (iter.hasNext()) {
+                            if (now - iter.next().value > 1200) iter.remove()
+                        }
                     }
-                    // Silent while media plays: demote what can't be captured (verified apps get a long grace period).
-                    if (anyMuted && media > 0 && settled && mainSilentFor > 1500) {
-                        val longSilence = mainSilentFor > 10_000
-                        val dropUids = mutedUids.filter { longSilence || (it !in verifiedUids && sessions.values.none { s -> s.uid == it && s.pkg in prefs.verified }) }
-                        val dropSessions = mutedDiscovered.filter { longSilence || it !in verifiedSessions }
-                        if (dropUids.isNotEmpty() || dropSessions.isNotEmpty()) {
-                            if (dropUids.size == 1 && dropSessions.isEmpty()) prefs.addBlocked(sessions.values.filter { it.uid in dropUids }.map { it.pkg }.toSet())
-                            mutedUids -= dropUids.toSet(); mutedDiscovered -= dropSessions.toSet(); rejectedSessions += dropSessions
+
+                    // Un-adopt if a fast-adopted session went silent (likely belonged to a different newly started app).
+                    if (adopted.isNotEmpty() && media > 0) {
+                        val staleAdopted = adopted.filter { (_, ts) -> now - ts > 1200 && (!realSignal || now - e.lastSignalMs > 1000) }.keys.toList()
+                        if (staleAdopted.isNotEmpty()) {
+                            for (sid in staleAdopted) {
+                                adopted.remove(sid)
+                                sessions.remove(sid)
+                                rejectedSessions += sid
+                                e.log("un-adopted #$sid (no 3D signal)")
+                            }
                             changed = true
                         }
                     }
+
+                    // Silent while media plays: demote what can't be captured (verified apps get a long grace period
+                    // and are NEVER added to prefs.blocked when another app plays while they are paused).
+                    if (anyMuted && media > 0 && settled && mainSilentFor > 1500) {
+                        val longSilence = mainSilentFor > 8_000
+                        val unverifiedDropUids = mutedUids.filter {
+                            it !in verifiedUids && sessions.values.none { s -> s.uid == it && s.pkg in prefs.verified }
+                        }
+                        val verifiedDropUids = if (longSilence) mutedUids.filter { it !in unverifiedDropUids } else emptyList()
+                        val dropUids = unverifiedDropUids + verifiedDropUids
+                        val dropSessions = mutedDiscovered.filter { longSilence || it !in verifiedSessions }
+                        if (dropUids.isNotEmpty() || dropSessions.isNotEmpty()) {
+                            // Only block apps that were NEVER verified (genuinely DRM / capture-blocked).
+                            if (unverifiedDropUids.size == 1 && verifiedDropUids.isEmpty() && dropSessions.isEmpty()) {
+                                prefs.addBlocked(sessions.values.filter { it.uid in unverifiedDropUids }.map { it.pkg }.toSet())
+                            }
+                            mutedUids -= dropUids.toSet()
+                            mutedDiscovered -= dropSessions.toSet()
+                            rejectedSessions += dropSessions
+                            changed = true
+                        }
+                    }
+
                     // Probe hears an un-muted known app: promote it to 3D.
                     if (now - e.probeSignalMs < 400 && e.probeUids.isNotEmpty()) {
                         val promote = e.probeUids
@@ -398,13 +505,18 @@ class TrackerService : LifecycleService() {
                         prefs.removeBlocked(sessions.values.filter { it.uid in promote }.map { it.pkg }.toSet())
                         changed = true
                     }
+
                     // Global effect only while audio we don't re-render is playing (bypass toggle: glitch-free).
                     // With a 3D app muted, short gaps between songs never switch it on (no tilt at song start).
-                    val wantGlobal = media > 0 && (!anyMuted || mainSilentFor > 3000)
-                    if (wantGlobal != globalEngaged) { globalEngaged = wantGlobal; effects.setEnabled(0, wantGlobal); LiveState.sessions = describe() }
+                    val wantGlobal = media > 0 && (!anyMuted || mainSilentFor > 2500)
+                    if (wantGlobal != globalEngaged) {
+                        globalEngaged = wantGlobal
+                        effects.setEnabled(0, headphones && mediaPlaying && wantGlobal)
+                        LiveState.sessions = describe()
+                    }
                     // Unexplained media playing: look for the player's session.
                     if (media > 0 && (!anyMuted || mainSilentFor > 1500)) discover(now, e)
-                    else if (anyMuted && media == 1 && now - e.lastSignalMs < 500) discover(now, e, adopt = true)
+                    else if (anyMuted && media == 1 && realSignal && now - e.lastSignalMs < 500) discover(now, e, adopt = true)
                 }
                 if (changed) reconcile()
             }
@@ -416,12 +528,14 @@ class TrackerService : LifecycleService() {
                         when { effects.modeOf(id) == Mode.MUTE -> " [3D]"; id in failedSessions -> " [fail]"; else -> "" } }.ifEmpty { "none" })
                 append("\ncapture: ").append(when { e == null -> "off (no permission)"; e.captureAll -> "all media"; captureUids.isEmpty() -> "idle"; else -> "uids $captureUids" })
                     .append(" · ch ").append(e?.captureChannels ?: 0)
-                    .append(" · signal ").append(if (e != null && SystemClock.uptimeMillis() - e.lastSignalMs < 500) "yes" else "no")
-                append("\nglobal effect: ").append(if (!globalSupported) "unsupported" else if (globalEngaged || immersive == null) "on" else "standby")
+                    .append(" · signal ").append(if (e != null && e.hasRealSignal && SystemClock.uptimeMillis() - e.lastSignalMs < 500) "yes" else "no")
+                append("\nglobal effect: ").append(if (!globalSupported) "unsupported" else if (headphones && mediaPlaying && (globalEngaged || immersive == null || !prefs.immersive)) "on" else "standby")
                 append("\nblocked apps: ").append(prefs.blocked.joinToString { it.substringAfterLast('.') }.ifEmpty { "none" })
                 append(" · rejected sessions: ").append(rejectedSessions.size)
                 append("\ncamera: brightness ").append(LiveState.cameraLuma).append("/255")
-                    .append(if (LiveState.lowLight) " · low-light boost on" else "").append(" · ").append("%.0f".format(LiveState.fps)).append(" fps")
+                    .append(if (LiveState.lowLight) " · low-light boost on" else "")
+                    .append(if (LiveState.cameraPreempted) " · in use" else "")
+                    .append(" · ").append("%.0f".format(LiveState.fps)).append(" fps")
                 append("\nlast scan: ").append(prober.lastReport)
                 append("\nevents: ").append(e?.eventLog?.ifEmpty { "none" } ?: "none")
             }
@@ -442,28 +556,28 @@ class TrackerService : LifecycleService() {
      *  - normal: a session must be playing in two scans ~0.8 s apart (filters notification blips),
      *    then its app is identified with test captures and handled by the per-app 3D path;
      *  - [adopt]: 3D audio is flowing and exactly one media player is active, so a new unmuted
-     *    playing session is that app's next track/video (e.g. YouTube starts a new session per
-     *    video). It's muted at once, otherwise you'd hear it twice (only one media player is active
-     *    and its audio is already being captured, so the new session can only be that app's);
+     *    playing session is likely that app's next track/video (e.g. YouTube starts a new session
+     *    per video). Muted immediately and verified by the watchdog over the next 1.2 s;
      *  - [force] (Refresh button): one immediate full scan, single pass.
      */
     private fun discover(now: Long, e: ImmersiveEngine, adopt: Boolean = false, force: Boolean = false) {
-        if (scanBusy || checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        if (scanBusy || !hasPermission(android.Manifest.permission.RECORD_AUDIO)) return
         val full = force || (!adopt && now - lastFullScanMs > 20_000 && pendingDiscovery.isEmpty())
         if (!full && now - lastQuickScanMs < if (adopt) 2500 else if (pendingDiscovery.isEmpty()) 2000 else 900) return
         if (full) lastFullScanMs = now
         lastQuickScanMs = now
         val skip = HashSet<Int>(sessions.keys).apply { addAll(rejectedSessions); add(e.trackSession) }
-        val depth = if (full) dev.spatial5.audio.SessionProber.FULL_DEPTH else dev.spatial5.audio.SessionProber.QUICK_DEPTH
+        val depth = if (full) SessionProber.FULL_DEPTH else SessionProber.QUICK_DEPTH
         val pending = pendingDiscovery.keys.filter { it !in skip }
         scanBusy = true; LiveState.scanning = true
+        prober.resetCancel()
         try {
             scanExec.execute {
                 val confirmedNow = try {
                     val found = prober.findPlaying(depth, skip)
                     if (adopt && found.size == 1) {
-                        // Still playing a moment later? (not a notification blip)
-                        SystemClock.sleep(500); prober.measure(found)
+                        try { Thread.sleep(450) } catch (_: InterruptedException) { return@execute }
+                        prober.measure(found)
                     } else found + prober.measure(pending.filter { it !in found })
                 } catch (_: Throwable) { emptyList() }
                 tracker.post {
@@ -472,7 +586,7 @@ class TrackerService : LifecycleService() {
                     val engine = immersive ?: return@post
                     val media = mediaPlayers(engine.trackPlaying)
                     if (adopt) {
-                        val uid = captureUids.singleOrNull()
+                        val uid = captureUids.singleOrNull()?.takeIf { it > 0 }
                         if (confirmedNow.size != 1 || uid == null || media != 1) return@post
                         val sid = confirmedNow.first()
                         val owner = sessions.values.firstOrNull { it.uid == uid }?.pkg ?: "uid $uid"
@@ -498,14 +612,18 @@ class TrackerService : LifecycleService() {
     private fun identify(sid: Int, engine: ImmersiveEngine) {
         val all = candidateUids()
         val known = prefs.knownPlayers.mapNotNull { uidOf(it).takeIf { u -> u >= 10000 } }.toSet()
-        val groups = listOf(listOfNotNull(lastIdentifiedUid?.takeIf { it in all }), all.filter { it in known && it != lastIdentifiedUid },
-            all.filter { it !in known && it != lastIdentifiedUid }).filter { it.isNotEmpty() }
+        val groups = listOf(
+            listOfNotNull(lastIdentifiedUid?.takeIf { it in all }),
+            all.filter { it in known && it != lastIdentifiedUid },
+            all.filter { it !in known && it != lastIdentifiedUid },
+        ).filter { it.isNotEmpty() }
         scanBusy = true; LiveState.scanning = true
         try {
             scanExec.execute {
                 val uid = try { engine.identifyUid(groups) } catch (_: Throwable) { null }
                 tracker.post {
                     scanBusy = false; LiveState.scanning = false
+                    if (immersive !== engine) return@post
                     if (uid == null) {
                         rejectedSessions += sid      // app blocks capture or isn't a media app: stays Standard
                         engine.log("session #$sid: owner not capturable")
@@ -574,14 +692,21 @@ class TrackerService : LifecycleService() {
 
     private fun headphonesConnected() = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in HEADPHONE_TYPES }
 
-    /** Our own output only plays while captured audio is non-silent, so any active player counts. */
-    private fun somethingPlaying() = audio.activePlaybackConfigurations.isNotEmpty()
+    private fun inCall(): Boolean = audio.mode != AudioManager.MODE_NORMAL
+
+    /** Active media playback only (ignores calls, notifications, alarms, UI clicks). */
+    private fun somethingPlaying(): Boolean =
+        !inCall() && audio.activePlaybackConfigurations.any { it.audioAttributes.usage in MEDIA_USAGES }
 
     /** Decide whether tracking should be running right now. Main thread. */
     private fun evaluate() {
         val phones = headphonesConnected()
-        if (phones != headphones) { headphones = phones; tracker.post { reconcile() } }
         val playing = somethingPlaying()
+        if (phones != headphones || playing != mediaPlaying) {
+            headphones = phones
+            mediaPlaying = playing
+            tracker.post { reconcile() }
+        }
         val shouldRun = playing && phones && !paused
         val faceMode = prefs.faceMode && hasCamera()
         val wantCamera = shouldRun && faceMode && (screenOn || !prefs.pauseScreenOff)
@@ -593,20 +718,30 @@ class TrackerService : LifecycleService() {
         if (shouldRun != active) {
             active = shouldRun
             tracker.post {
-                if (shouldRun) { motion.start(); tracker.removeCallbacks(tick); tracker.post(tick) }
-                else {
-                    motion.stop(); tracker.removeCallbacks(tick)
+                if (shouldRun) {
+                    motion.start()
+                    prevYaw = 0.0; yawVel = 0.0; lastTickTime = now()
+                    tracker.removeCallbacks(tick)
+                    tracker.post(tick)
+                } else {
+                    motion.stop()
+                    tracker.removeCallbacks(tick)
+                    engine.onIdle()
+                    prevYaw = 0.0; yawVel = 0.0; lastTickTime = 0.0
                     effects.update(0.0, strength)           // neutral while idle
                     LiveState.yaw = 0f; LiveState.yawVelocity = 0f
                 }
             }
         }
         LiveState.active = active
+        LiveState.cameraPreempted = face.cameraPreempted
         val status = when {
             paused -> "Paused"
+            inCall() -> "Paused: phone call in progress"
             !phones -> "Paused: connect your earbuds"
             !playing -> "Idle: waiting for media to play"
             prefs.faceMode && !hasCamera() -> "Camera permission missing: using phone motion"
+            faceMode && face.cameraPreempted -> "Camera in use: using phone motion"
             faceMode && !wantCamera -> "Screen off: camera paused"
             faceMode -> "Tracking your head with the front camera"
             else -> "Tracking with phone motion"
@@ -615,7 +750,7 @@ class TrackerService : LifecycleService() {
         if (status != lastStatus) { lastStatus = status; notifyStatus(status) }
     }
 
-    /** Catches state changes that have no callback (e.g. our own output pausing). */
+    /** Catches state changes that have no callback (e.g. our own output pausing or call ending). */
     private val heartbeat = object : Runnable {
         override fun run() { evaluate(); main.postDelayed(this, 1000) }
     }
@@ -623,10 +758,16 @@ class TrackerService : LifecycleService() {
     private val tick = object : Runnable {
         override fun run() {
             val t = now()
+            // Seamless motion fallback while another app temporarily holds the front camera.
+            val wantFace = prefs.faceMode && hasCamera() && !face.cameraPreempted && (screenOn || !prefs.pauseScreenOff)
+            val desiredMode = if (wantFace) HeadPoseEngine.Mode.FACE else HeadPoseEngine.Mode.MOTION
+            if (engine.mode != desiredMode) engine.mode = desiredMode
+
             val yaw = engine.tick(t)
             val dt = (t - lastTickTime).coerceIn(1e-3, 0.1)
             lastTickTime = t
-            val v = (yaw - prevYaw) / dt
+            val dy = HeadPoseEngine.wrapDeg(yaw - prevYaw)
+            val v = dy / dt
             prevYaw = yaw
             yawVel += (v - yawVel) * (1 - exp(-dt / 0.05))
             LiveState.yaw = yaw.toFloat()
@@ -634,6 +775,7 @@ class TrackerService : LifecycleService() {
             // Light path: world-fixed front is at -yaw relative to the head (predicted for BT latency).
             effects.update(-LiveState.predictedYaw(LIGHT_LEAD).toDouble(), strength)
             LiveState.faceVisible = engine.faceVisible
+            LiveState.cameraPreempted = face.cameraPreempted
             LiveState.fps = face.fps
             LiveState.cameraLuma = face.brightness
             LiveState.lowLight = face.lowLightActive
@@ -642,7 +784,7 @@ class TrackerService : LifecycleService() {
     }
 
     private fun applyPrefs() {
-        val faceMode = prefs.faceMode && hasCamera()
+        val faceMode = prefs.faceMode && hasCamera() && !face.cameraPreempted && (screenOn || !prefs.pauseScreenOff)
         val s = prefs.strength / 100.0 * 1.2
         val smooth = prefs.smoothness / 100.0
         val cine = cinemaActive()
@@ -660,12 +802,18 @@ class TrackerService : LifecycleService() {
     }
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == Prefs.K_IMMERSIVE && !prefs.immersive && immersive != null) {
+        if (key == Prefs.K_IMMERSIVE && !prefs.immersive) {
             // Privacy: Standard needs no audio sharing, so give the permission back right away.
-            stopImmersive(); goForeground(withProjection = false)
+            LiveState.immersiveLost = false
+            if (immersive != null || projection != null) {
+                stopImmersive()
+                goForeground(withProjection = false)
+            }
         }
-        if (key == Prefs.K_IMMERSIVE && prefs.immersive) tracker.post {
-            sessions.values.forEach { if (it.uid > 0 && it.pkg !in prefs.blocked) mutedUids += it.uid }
+        if (key == Prefs.K_IMMERSIVE && prefs.immersive) {
+            tracker.post {
+                sessions.values.forEach { if (it.uid > 0 && it.pkg !in prefs.blocked) mutedUids += it.uid }
+            }
         }
         applyPrefs()
         if (key == Prefs.K_FACE_MODE) goForeground(withProjection = projection != null)
@@ -683,7 +831,11 @@ class TrackerService : LifecycleService() {
             val uid = uidOf(pkg)
             tracker.post {
                 if (open) { addSession(id, pkg, uid, false); if (uid > 0) prefs.addKnownPlayer(pkg) }
-                else if (sessions.remove(id) != null) { failedSessions.remove(id); reconcile() }
+                else if (sessions.remove(id) != null) {
+                    failedSessions.remove(id)
+                    adopted.remove(id)
+                    reconcile()
+                }
             }
         }
     }
@@ -708,24 +860,30 @@ class TrackerService : LifecycleService() {
 
     // ---------------------------------------------------------------- notification
 
-    private fun goForeground(withProjection: Boolean) {
+    /** Updates foreground service type cleanly; returns the accepted bitmask. */
+    private fun goForeground(withProjection: Boolean): Int {
         val text = LiveState.status.ifEmpty { "Starting…" }
-        if (Build.VERSION.SDK_INT < 29) {
-            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), 0); return
-        }
-        val special = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        val base = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         val camera = if (Build.VERSION.SDK_INT >= 30 && prefs.faceMode && hasCamera()) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0
         val mic = if (Build.VERSION.SDK_INT >= 30 && withProjection && hasPermission(android.Manifest.permission.RECORD_AUDIO))
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         val proj = if (withProjection) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
-        // Most capable first; fall back if the system refuses a type (e.g. started from background).
-        val candidates = listOf(special or camera or mic or proj, special or camera or proj, special or proj, special or camera, special)
+        // Most capable first; importantly keep mic+proj even if camera is refused.
+        val candidates = listOf(
+            base or camera or mic or proj,
+            base or mic or proj,
+            base or camera or proj,
+            base or proj,
+            base or camera,
+            base,
+        )
         for (type in candidates.distinct()) {
             try {
-                ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), if (type == 0 && Build.VERSION.SDK_INT < 34) 0 else type)
-                return
+                ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), type)
+                return type
             } catch (t: Throwable) { Log.w(TAG, "foreground type $type refused: $t") }
         }
+        return 0
     }
 
     private fun createChannel() {
@@ -762,7 +920,9 @@ class TrackerService : LifecycleService() {
     }
 
     private fun notifyStatus(text: String) {
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+        } catch (_: Throwable) {}
     }
 
     companion object {
@@ -773,6 +933,7 @@ class TrackerService : LifecycleService() {
         const val ACTION_REFRESH_AUDIO = "dev.spatial5.REFRESH_AUDIO"
         const val ACTION_RESUME = "dev.spatial5.RESUME"
         const val ACTION_REFRESH = "dev.spatial5.REFRESH"
+        const val ACTION_RELOAD = "dev.spatial5.RELOAD"
         const val ACTION_PROJECTION = "dev.spatial5.PROJECTION"
         private const val EXTRA_CODE = "code"
         private const val EXTRA_DATA = "data"
@@ -781,19 +942,38 @@ class TrackerService : LifecycleService() {
         private const val TICK_MS = 10L          // 100 Hz control rate
         private const val LIGHT_LEAD = 0.12      // typical Bluetooth delay for the in-place path
         private val MEDIA_USAGES = setOf(
-            android.media.AudioAttributes.USAGE_MEDIA, android.media.AudioAttributes.USAGE_GAME, android.media.AudioAttributes.USAGE_UNKNOWN)
+            AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME, AudioAttributes.USAGE_UNKNOWN)
         private val HEADPHONE_TYPES = buildSet {
             add(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
             add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
             add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
             add(AudioDeviceInfo.TYPE_USB_HEADSET)
-            if (Build.VERSION.SDK_INT >= 31) { add(AudioDeviceInfo.TYPE_BLE_HEADSET) }
+            add(AudioDeviceInfo.TYPE_USB_DEVICE)
+            add(AudioDeviceInfo.TYPE_HEARING_AID)
+            if (Build.VERSION.SDK_INT >= 31) add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+            if (Build.VERSION.SDK_INT >= 33) add(AudioDeviceInfo.TYPE_BLE_BROADCAST)
         }
+        private val POPULAR_MEDIA_PKGS = listOf(
+            "com.spotify.music", "com.spotify.lite", "com.google.android.youtube",
+            "com.google.android.apps.youtube.music", "com.apple.android.music", "com.amazon.mp3",
+            "com.aspiro.tidal", "com.soundcloud.android", "deezer.android.app",
+            "com.netflix.mediaclient", "com.amazon.avod.thirdpartyclient", "com.disney.disneyplus",
+            "tv.twitch.android.app", "com.plexapp.android", "tv.plex.labs.plexamp",
+            "org.videolan.vlc", "com.maxmpz.audioplayer", "au.com.shiftyjelly.pocketcasts",
+            "com.audible.application", "com.bandcamp.android", "com.qobuz.music",
+            "com.jio.media.jiobeats", "com.bsbportal.music", "com.gaana",
+            "com.mxtech.videoplayer.ad", "com.mxtech.videoplayer.pro", "org.jellyfin.mobile",
+            "com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.instagram.android",
+        )
 
         private fun now() = SystemClock.elapsedRealtimeNanos() / 1e9
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, TrackerService::class.java).setAction(ACTION_REFRESH))
+        }
+
+        fun reload(context: Context) {
+            ContextCompat.startForegroundService(context, Intent(context, TrackerService::class.java).setAction(ACTION_RELOAD))
         }
 
         fun startWithProjection(context: Context, code: Int, data: Intent) {
@@ -802,7 +982,11 @@ class TrackerService : LifecycleService() {
         }
 
         fun send(context: Context, action: String) {
-            context.startService(Intent(context, TrackerService::class.java).setAction(action))
+            try {
+                context.startService(Intent(context, TrackerService::class.java).setAction(action))
+            } catch (_: Throwable) {
+                ContextCompat.startForegroundService(context, Intent(context, TrackerService::class.java).setAction(action))
+            }
         }
     }
 }

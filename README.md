@@ -93,7 +93,7 @@ you on Motion or Standard.
 |---|---|
 | Camera (optional) | Face tracking. Frames are processed in memory and never stored. |
 | Record audio + screen capture (optional) | Android's playback capture, used by Immersive 3D to re-render other apps' audio. The microphone is not used. |
-| Query all packages | Immersive 3D: finding which installed app owns the audio being played. |
+| Scoped media app queries (`<queries>`) | Immersive 3D: identifying which installed media player owns the audio being played (no `QUERY_ALL_PACKAGES`). |
 | Modify audio settings | Standard mode's effect, and muting a player's original output in Immersive 3D. |
 | Foreground service, notifications | Running in the background with a persistent notification. |
 
@@ -117,13 +117,14 @@ is removed), so nothing it sees or hears can leave the phone.
 ## Building
 
 ```
-./gradlew assembleRelease
+./gradlew assembleRelease bundleRelease
 ```
 
-The APK ends up in `app/build/outputs/apk/release/`. Without a signing key the release build is
-signed with your local debug key, which is fine for trying it out. Unit tests (`./gradlew
-testDebugUnitTest`) cover the renderer (direction, timing between the ears, tone match, distortion,
-clicks), the tracking filters and the low-light image path. One of them writes a short demo file to
+The APK ends up in `app/build/outputs/apk/release/` and the Google Play App Bundle (`.aab`) in
+`app/build/outputs/bundle/release/`. Without a signing key the release build is signed with your
+local debug key, which is fine for trying it out. Unit tests (`./gradlew testDebugUnitTest`) cover
+the renderer (direction, timing between the ears, tone match, distortion, clicks), 360° head-pose
+fusion, tracking filters, and the low-light image path. One of them writes a short demo file to
 `app/build/demo/head_tracking_demo.wav` that you can listen to on headphones.
 
 `tools/` has the scripts that turned the KEMAR measurements and the head scan into the small binary
@@ -131,9 +132,10 @@ assets in `app/src/main/assets/`.
 
 ### Releases
 
-`.github/workflows/release.yml` builds a signed APK and attaches it to a GitHub release. Start it
-from **Actions → Release → Run workflow** with a version number (it creates the tag and the
-release), or push a tag like `v1.2`. It needs two repository secrets:
+`.github/workflows/release.yml` builds a signed APK (attached to the GitHub release) and a signed
+Play Store `.aab` bundle (uploaded as a workflow artifact). Start it from **Actions → Release → Run
+workflow** with a version number (it creates the tag and the release), or push a tag like `v1.2`. It
+needs two repository secrets:
 
 - `KEYSTORE_BASE64`: the release keystore, base64-encoded (`base64 -w0 release.jks`)
 - `KEYSTORE_PASSWORD`: its password (used for the key too)
